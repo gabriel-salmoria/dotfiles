@@ -53,6 +53,7 @@ AUR_GUI_PKGS=(
 )
 
 THEME_PKGS=(
+  adw-gtk-theme
   dolphin
   qt6ct
   kvantum
@@ -291,11 +292,11 @@ apply_gsettings() {
     return
   fi
   if [[ $DRY_RUN -eq 1 ]]; then
-    echo "  [dry]  gsettings: color-scheme=prefer-dark, theme=Wallbash-Gtk, icon=Tela-circle-dracula, cursor=Bibata-Modern-Ice (24)"
+    echo "  [dry]  gsettings: color-scheme=prefer-dark, theme=adw-gtk3-dark, icon=Tela-circle-dracula, cursor=Bibata-Modern-Ice (24)"
     return
   fi
   gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' || true
-  gsettings set org.gnome.desktop.interface gtk-theme 'Wallbash-Gtk' || true
+  gsettings set org.gnome.desktop.interface gtk-theme 'adw-gtk3-dark' || true
   gsettings set org.gnome.desktop.interface icon-theme 'Tela-circle-dracula' || true
   gsettings set org.gnome.desktop.interface cursor-theme 'Bibata-Modern-Ice' || true
   gsettings set org.gnome.desktop.interface cursor-size 24 || true
@@ -341,8 +342,8 @@ fi
 
 # 2. Themes, Dolphin & Qt/GTK
 if group_selected "themes"; then
-  echo "[2/5] Themes, Dolphin & Qt6/GTK3/GTK4 (Wallbash-Gtk, Kvantum, kdeglobals, Tela-circle-dracula, Bibata-Modern-Ice)"
-  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install missing Dolphin, Qt & font packages?" "y"; then
+  echo "[2/5] Themes, Dolphin & Qt6/GTK3/GTK4 (adw-gtk3-dark + mono-dark CSS/Kvantum, kdeglobals, Tela-circle-dracula, Bibata-Modern-Ice)"
+  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install missing Dolphin, GTK/Qt & font packages?" "y"; then
     install_pacman_pkgs "${THEME_PKGS[@]}"
     if [[ ! -d "$HOME/.local/share/icons/Tela-circle-dracula" ]] && ! pacman -Qi tela-circle-icon-theme-all >/dev/null 2>&1; then
       if ask "  Install Tela-circle icon theme from pacman?" "y"; then
@@ -355,9 +356,8 @@ if group_selected "themes"; then
       fi
     fi
   fi
-  if ask "  Symlink Dolphin, Qt, GTK 3/4, Wallbash-Gtk theme & apply gsettings?" "y"; then
+  if ask "  Symlink Dolphin, Qt/Kvantum & GTK 3/4 dark configs + apply gsettings?" "y"; then
     link_configs "${THEME_CFGS[@]}"
-    link_one "$REPO_DIR/.local/share/themes/Wallbash-Gtk" "$HOME/.local/share/themes/Wallbash-Gtk" "theme-Wallbash-Gtk"
     apply_gsettings
   fi
   echo

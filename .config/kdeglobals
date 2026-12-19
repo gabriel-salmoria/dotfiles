@@ -48,8 +48,8 @@ ForegroundNormal=#FFFFFFFF
 [General]
 AccentColor=154,156,230
 AccentColorFromWallpaper=false
-ColorScheme=Wallbash
-Name=Wallbash
+ColorScheme=MonoDark
+Name=MonoDark
 TerminalApplication=foot
 
 [Icons]
