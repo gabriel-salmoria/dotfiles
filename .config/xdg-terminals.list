@@ -1,0 +1,4 @@
+# Default terminal preference for xdg-terminal-exec
+foot.desktop
+kitty.desktop
+Alacritty.desktop

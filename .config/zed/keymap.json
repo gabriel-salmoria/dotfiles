@@ -1,0 +1,35 @@
+// Zed keymap
+//
+// For information on binding keys, see the Zed
+// documentation: https://zed.dev/docs/key-bindings
+//
+// To see the default key bindings run zed: open default keymap
+// from the command palette.
+[
+  {
+    "context": "vim_mode == normal",
+    "bindings": {
+      "space space": "file_finder::Toggle",
+      "g b": "pane::GoBack"
+    }
+  },
+  {
+    "context": "Editor",
+    "bindings": {
+      // "j k": ["workspace::SendKeystrokes", "escape"]
+    }
+  },
+  {
+    "bindings": {
+      "alt-h": "workspace::ToggleLeftDock",
+      "alt-j": "workspace::ToggleBottomDock",
+      "alt-l": "workspace::ToggleRightDock"
+    }
+  },
+  {
+    "context": "Workspace || Editor || Pane",
+    "bindings": {
+      "alt-enter": "editor::AcceptEditPrediction"
+    }
+  }
+]

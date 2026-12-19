@@ -1,0 +1,23 @@
+color=0f110d
+font=JetBrainsMono Nerd Font
+font-size=16
+indicator-radius=90
+indicator-thickness=4
+inside-color=0f110d
+inside-clear-color=0f110d
+inside-ver-color=0f110d
+inside-wrong-color=0f110d
+ring-color=2a2a2a
+ring-clear-color=949494
+ring-ver-color=d6d6d6
+ring-wrong-color=f7768e
+key-hl-color=fcfcfc
+bs-hl-color=949494
+line-color=0f110d
+separator-color=0f110d
+text-color=fcfcfc
+text-clear-color=fcfcfc
+text-ver-color=fcfcfc
+text-wrong-color=f7768e
+show-failed-attempts
+ignore-empty-password

@@ -1,0 +1,13 @@
+[user]
+	name = Gabriel Salmoria
+	email = gabriel.salmoria@proton.me
+[includeIf "gitdir:~/Documents/lisha/"]
+	path = ~/.gitconfig-lisha
+[credential "https://gitlab.lisha.ufsc.br"]
+	helper = libsecret
+[credential "https://github.com"]
+	helper = 
+	helper = !/usr/bin/gh auth git-credential
+[credential "https://gist.github.com"]
+	helper = 
+	helper = !/usr/bin/gh auth git-credential

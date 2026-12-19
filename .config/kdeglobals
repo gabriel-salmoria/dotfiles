@@ -1,0 +1,82 @@
+[Colors:Button]
+BackgroundAlternate=#2B2B2BFF
+BackgroundNormal=#1A1A1AFF
+DecorationFocus=#B8B8B8FF
+DecorationHover=#B8B8B8FF
+ForegroundNormal=#FFFFFFFF
+
+[Colors:Complementary]
+BackgroundAlternate=#1A1A1AFF
+BackgroundNormal=#0F110DFF
+DecorationFocus=#B8B8B8FF
+DecorationHover=#B8B8B8FF
+ForegroundNormal=#FFFFFFFF
+
+[Colors:Header]
+BackgroundAlternate=#1A1A1AFF
+BackgroundNormal=#0F110DFF
+DecorationFocus=#B8B8B8FF
+DecorationHover=#B8B8B8FF
+ForegroundInactive=#FFFFFFFF
+ForegroundNormal=#FFFFFFFF
+
+[Colors:Selection]
+BackgroundAlternate=#D6D6D6FF
+BackgroundNormal=#B8B8B8FF
+DecorationFocus=#B8B8B8FF
+DecorationHover=#B8B8B8FF
+ForegroundNormal=#0F110DFF
+
+[Colors:Tooltip]
+BackgroundNormal=#1A1A1AFF
+ForegroundNormal=#FFFFFFFF
+
+[Colors:View]
+BackgroundAlternate=#1A1A1AFF
+BackgroundNormal=#0F110DFF
+DecorationFocus=#B8B8B8FF
+DecorationHover=#B8B8B8FF
+ForegroundNormal=#FFFFFFFF
+
+[Colors:Window]
+BackgroundAlternate=#1A1A1AFF
+BackgroundNormal=#0F110DFF
+DecorationFocus=#B8B8B8FF
+DecorationHover=#B8B8B8FF
+ForegroundNormal=#FFFFFFFF
+
+[General]
+AccentColor=154,156,230
+AccentColorFromWallpaper=false
+ColorScheme=Wallbash
+Name=Wallbash
+TerminalApplication=foot
+
+[Icons]
+Theme=Tela-circle-dracula
+
+[KDE]
+widgetStyle=kvantum
+
+[KFileDialog Settings]
+Allow Expansion=false
+Automatically select filename extension=true
+Breadcrumb Navigation=true
+Decoration position=2
+Show Full Path=false
+Show Inline Previews=true
+Show Preview=false
+Show Speedbar=true
+Show hidden files=false
+Sort by=Name
+Sort directories first=true
+Sort hidden files last=false
+Sort reversed=false
+Speedbar Width=105
+View Style=DetailTree
+
+[UiSettings]
+ColorScheme=colors
+
+[Wallet]
+Enabled=false

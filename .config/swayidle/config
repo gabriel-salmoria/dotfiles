@@ -1,0 +1,7 @@
+# 4-stage idle pipeline (matches your previous hypridle timings):
+# 60s dim -> 120s lock -> 300s DPMS off -> 500s suspend
+timeout 60  'brightnessctl -s && brightnessctl s 1%' resume 'brightnessctl -r'
+timeout 120 'swaylock -f'
+timeout 300 'wlopm --off "*"' resume 'wlopm --on "*"'
+timeout 500 'systemctl suspend'
+before-sleep 'swaylock -f'
