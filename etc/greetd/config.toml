@@ -1,0 +1,14 @@
+# Installed to /etc/greetd/config.toml by install.sh (__USER__ is replaced with $USER).
+# Boot flow: LUKS2 unlock (Plymouth) -> [initial_session] straight into MangoWM (1 password).
+# Logout flow: [default_session] drops to monochrome dark tuigreet (0 MB post-login).
+
+[terminal]
+vt = 1
+
+[initial_session]
+command = "mango"
+user = "__USER__"
+
+[default_session]
+command = "tuigreet --time --remember --asterisks --cmd mango --theme 'border=white;text=white;prompt=white;time=darkgray;action=white;button=white;container=black;input=white'"
+user = "greeter"

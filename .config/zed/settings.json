@@ -10,25 +10,6 @@
 {
   // themes
   "cli_default_open_behavior": "existing_window",
-  "ssh_connections": [
-    {
-      "host": "192.168.253.102",
-      "username": "ia",
-      "args": [],
-      "projects": [
-        {
-          "paths": [
-            "/home/ia"
-          ]
-        },
-        {
-          "paths": [
-            "/home/ia/test-chandra/./"
-          ]
-        }
-      ]
-    }
-  ],
   "project_panel": {
     "dock": "left"
   },

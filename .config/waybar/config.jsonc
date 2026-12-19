@@ -6,8 +6,7 @@
   "reload_style_on_change": true,
 
   "modules-left": [
-    "ext/workspaces",
-    "dwl/window"
+    "ext/workspaces"
   ],
 
   "modules-center": [
@@ -31,11 +30,6 @@
     "sort-by-id": true
   },
 
-  "dwl/window": {
-    "format": "{title}",
-    "max-length": 42
-  },
-
   "clock": {
     "format": "{:%a %d %b  %H:%M}",
     "tooltip-format": "<tt><small>{calendar}</small></tt>"
@@ -53,16 +47,15 @@
     "format": "{icon} {volume}%",
     "format-muted": "󰖁 muted",
     "format-icons": ["󰕿", "󰖀", "󰕾"],
-    "on-click": "pwmenu --launcher fuzzel || pavucontrol",
-    "on-click-right": "pwvucontrol || pavucontrol",
+    "on-click": "pavucontrol",
     "on-click-middle": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
     "on-scroll-up": "wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+",
     "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-",
-    "tooltip-format": "{node_name} ({volume}%)\nLeft-click: switch device\nRight-click: full mixer\nMiddle-click: mute"
+    "tooltip-format": "{node_name} ({volume}%)\nLeft-click: audio mixer & devices\nMiddle-click: mute"
   },
 
   "custom/easyeffects": {
-    "format": "󰓃",
+    "format": "EQ",
     "tooltip-format": "EasyEffects (left-click to open)",
     "on-click": "easyeffects"
   },
@@ -71,8 +64,8 @@
     "format-wifi": "󰤨 {essid}",
     "format-ethernet": "󰈀 {ifname}",
     "format-disconnected": "󰤭 off",
-    "tooltip-format": "{ifname}: {ipaddr}/{cidr}\nSignal: {signalStrength}%\nLeft-click: Wi-Fi menu\nRight-click: full editor",
-    "on-click": "networkmanager_dmenu || nm-connection-editor",
+    "tooltip-format": "{ifname}: {ipaddr}/{cidr}\nSignal: {signalStrength}%\nLeft-click: quick Wi-Fi (nmtui)\nRight-click: full editor",
+    "on-click": "foot --app-id=tui-float -e nmtui",
     "on-click-right": "nm-connection-editor",
     "max-length": 18
   },
@@ -82,8 +75,8 @@
     "format-connected": "󰂱 {device_alias}",
     "format-connected-battery": "󰂱 {device_alias} {device_battery_percentage}%",
     "format-off": "󰂲",
-    "tooltip-format": "{controller_alias}\n{num_connections} connected\nLeft-click: Bluetooth GUI\nRight-click: toggle radio",
-    "on-click": "overskride || bzmenu --launcher fuzzel",
+    "tooltip-format": "{controller_alias}\n{num_connections} connected\nLeft-click: Bluetooth (bluetui)\nRight-click: toggle radio",
+    "on-click": "foot --app-id=tui-float -e bluetui",
     "on-click-right": "rfkill toggle bluetooth",
     "max-length": 18
   },
@@ -107,7 +100,7 @@
 
   "custom/power": {
     "format": "⏻",
-    "tooltip-format": "Power menu",
-    "on-click": "choice=$(printf 'Lock\\nSuspend\\nReboot\\nShutdown\\nDisplays\\nWallpaper' | fuzzel --dmenu -p 'System: '); case \"$choice\" in Lock) swaylock;; Suspend) systemctl suspend;; Reboot) systemctl reboot;; Shutdown) systemctl poweroff;; Displays) nwg-displays;; Wallpaper) waypaper;; esac"
+    "tooltip-format": "System menu",
+    "on-click": "choice=$(printf 'Lock\\nSuspend\\nReboot\\nShutdown\\nDisplays' | fuzzel --dmenu -p 'System: '); case \"$choice\" in Lock) swaylock;; Suspend) systemctl suspend;; Reboot) systemctl reboot;; Shutdown) systemctl poweroff;; Displays) wdisplays;; esac"
   }
 }

@@ -1,39 +1,54 @@
-# Minimal MangoWM Dotfiles
+# Minimal Arch (`linux-lts`) + MangoWM Dotfiles
 
-Monochrome dark (`#0f110d` / `#d6d6d6`), zero-blur, zero-tray-applet Wayland setup built on **MangoWM** (`wlroots` + `SceneFX`), with clean monochrome dark theming (`adw-gtk3-dark` + CSS overrides, `Kvantum/mono-dark`, `kdeglobals`, `Tela-circle-dracula`, `Bibata-Modern-Ice`) and optional configs for **Neovim**, **Zsh/Starship**, **Dolphin**, **btop**, **fastfetch**, **Zathura**, **ncspot**, **Zed**, **EasyEffects**, and **GameMode**.
+Monochrome dark (`#0f110d` / `#d6d6d6`), zero-blur Wayland desktop built on **MangoWM** (`wlroots` + `SceneFX`), designed for a **clean formatted Arch Linux (`linux-lts`)** laptop with **single-password LUKS2 full-disk encryption**.
 
-## Repository Layout
+## Boot & Login Flow (1 Password, 0 MB UI Post-Login)
+1. Power on → **Plymouth** displays a clean dark LUKS2 password prompt → unlocks encrypted root → **exits to 0 MB**.
+2. **`greetd`** (~1.5 MB daemon) runs `[initial_session]` straight into **`mango`** — **no second login password on boot**.
+3. If you ever log out or `mango` exits, `greetd` falls back to monochrome **`tuigreet`** (exits to **0 MB** after re-login).
 
-| Group | Configs | Notes |
-| :--- | :--- | :--- |
-| **`desktop`** | `mango`, `waybar`, `foot`, `kanshi`, `fuzzel`, `mako`, `swayidle`, `swaylock`, `satty`, `xdg-desktop-portal`, `mimeapps.list`, `xdg-terminals.list` | Core WM (dwindle, 2px rounded borders, smooth animations, `blur=0`, Bibata cursor, modal window rules), 4-stage idle/DPMS (`wlopm`), zero-polling bar, auto HDMI profiles, full Hyprland keybind port, optional bloat service masking |
-| **`themes`** | `dolphinrc`, `baloofilerc`, `kdeglobals`, `qt6ct`, `Kvantum`, `gtk-3.0`, `gtk-4.0`, `menus` | Clean `adw-gtk3-dark` + 25-line CSS monochrome overrides, `mono-dark` Kvantum + AMOLED Dolphin (Baloo off → 0 MB idle), `gsettings` dark preference |
-| **`nvim`** | `nvim` | Your Lazy.nvim Lua config, snippets, and templates |
-| **`shell`** | `zsh`, `starship`, `btop`, `fastfetch`, `zathura`, `ncspot`, `.gitconfig` | Clean HyDE-free `zsh` (API keys in gitignored `~/.config/zsh/secrets.zsh`) and HyDE-free `fastfetch` |
-| **`extras`** | `zed`, `easyeffects`, `gamemode.ini` | Zed editor settings, EasyEffects presets, and AMD Vega Lucienne GPU clock config |
+## Fresh Arch Install Steps
 
-## Install
+1. Boot the Arch ISO and install with `archinstall` (or manually):
+   - **Kernel:** `linux-lts`
+   - **Disk encryption:** LUKS2 on `/`
+   - **Network:** NetworkManager
+   - **Profile:** Minimal *(no DE, no SDDM)*
+   - **Extra packages:** `git`, `base-devel`
+2. Reboot, log into `tty1`, clone this repo, and run:
+   ```bash
+   ./install.sh
+   ```
+3. Enable Plymouth in `/etc/mkinitcpio.conf` (add `plymouth` before `sd-encrypt`/`encrypt`, e.g.):
+   ```text
+   HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block sd-encrypt filesystems fsck)
+   ```
+   Add `quiet splash` to your bootloader kernel parameters, then rebuild initramfs:
+   ```bash
+   sudo mkinitcpio -P
+   ```
+4. Validate MangoWM config syntax against `0.19.x` (`/etc/mango/config.conf`) before rebooting:
+   ```bash
+   mango -c ~/.config/mango/config.conf -p
+   ```
 
-Run the interactive installer (asks per group whether to install packages and/or symlink configs):
+## Installer Sections (`./install.sh`)
+
+* **Part 1 — Mandatory Core (`core`, official Arch `extra`):**
+  * **Hardware:** `amd-ucode`, `sof-firmware`, `mesa`, `vulkan-radeon`
+  * **Boot & Login:** `plymouth`, `greetd`, `greetd-tuigreet` (writes `/etc/greetd/config.toml` from `etc/greetd/config.toml`)
+  * **OS Plumbing:** `pipewire-pulse`, `pipewire-alsa`, `networkmanager`, `bluez`, `udisks2`, `libnotify`, `xdg-user-dirs`
+  * **WM & Core Session:** `mangowm`, `waybar`, `foot`, `fuzzel`, `mako`, `swaybg`, `kanshi`, `wdisplays`, `swaylock`, `swayidle`, `wlopm`, `brightnessctl`, `playerctl`, `grim`, `slurp`, `wl-clipboard`, `cliphist`, `satty`, `xdg-desktop-portal-wlr`, `xdg-desktop-portal-gtk`, `pavucontrol`, `nm-connection-editor`, `bluetui`, `lxqt-policykit`, `fd`
+  * **File Manager & Theme:** `dolphin`, `kio-extras`, `archlinux-xdg-menu`, `kvantum` (`mono-dark`), `adw-gtk-theme`, `tela-circle-icon-theme-dracula`, `ttf-jetbrains-mono-nerd`, `cantarell-fonts`, `noto-fonts-emoji`
+  * Bootstraps `yay`, links configs + `~/Pictures/Wallpapers`, sets `gsettings`, enables base services, and masks idle-bloat user services.
+* **Part 2 — Optional User Apps (`[Y/n]` per group):**
+  * **`dev`:** `zsh`, `starship`, `neovim`, `git`, `github-cli`, `base-devel`, `cmake`, `btop`, `pnpm`, `ripgrep`, `curl` + AUR `autojump` (`j`)
+  * **`apps`:** `zed`, `ttf-ibm-plex` + AUR `zen-browser-bin`, `delta-app-bin`
+  * **`gaming`:** enables `[multilib]` + `easyeffects`, `lsp-plugins-lv2`, `gamemode`, `lib32-gamemode`, `mangohud`, `gamescope`, `steam`, `wine`, `linux-lts-headers` + AUR `hydra-launcher-bin`, `pcsx2-git`, `xpadneo-dkms`
+  * **`polish`:** optional AUR `waypaper`, `bibata-cursor-theme`, `qt6ct-kde`
+
 ```bash
-./install.sh
+./install.sh --dry-run             # Preview everything safely
+./install.sh --no-packages         # Configs & services only
+./install.sh --only core,dev,apps  # Selected sections only
 ```
-
-Useful flags:
-```bash
-./install.sh --dry-run                    # Preview everything without touching your system
-./install.sh --no-packages                # Only symlink configs (skip pacman/AUR)
-./install.sh --only desktop,themes,nvim   # Run only specific groups
-./install.sh --yes                        # Accept defaults non-interactively
-```
-
-Existing files in `~/.config` are backed up automatically to `~/.config-backup-<timestamp>` before symlinking.
-
-## Testing Side-by-Side
-
-Validate MangoWM config syntax before logging in:
-```bash
-mango -c ~/.config/mango/config.conf -p
-```
-
-Select **Mango** at SDDM to test safely alongside HyDE.

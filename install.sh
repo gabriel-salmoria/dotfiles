@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+  echo "Do not run this script as root or with sudo. Run './install.sh' as your normal user." >&2
+  exit 1
+fi
+
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR="$REPO_DIR/.config"
 DEST_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -12,81 +17,148 @@ SKIP_PACKAGES=0
 ONLY_GROUPS=""
 
 # =============================================================================
-# Package groups (Arch Linux)
+# PART 1: MANDATORY OS PLUMBING, LUKS/LOGIN & WAYLAND DESKTOP CORE
+# 100% official Arch extra repos. 1 tool per job, 0 tray applets, 0 MB login UI.
 # =============================================================================
-CORE_PKGS=(
-  mangowm
-  waybar
-  foot
-  fuzzel
-  mako
-  kanshi
-  swaybg
-  swayidle
-  swaylock
-  wlopm
-  grim
-  slurp
-  satty
-  cliphist
-  wl-clipboard
-  wl-clip-persist
-  brightnessctl
-  playerctl
-  pavucontrol
-  nwg-displays
-  nwg-look
-  xdg-desktop-portal-wlr
-  xdg-desktop-portal-gtk
-  nm-connection-editor
-  archlinux-xdg-menu
-  fd
+
+# Hardware firmware & AMD GPU drivers (0 MB runtime overhead for ucode/sof)
+HW_PKGS=(
+  amd-ucode        # AMD Ryzen CPU microcode security/stability fixes
+  sof-firmware     # Built-in laptop microphone & speaker firmware
+  mesa             # OpenGL / Wayland + VA-API video acceleration
+  vulkan-radeon    # AMD Vulkan driver (RADV)
 )
 
-AUR_GUI_PKGS=(
-  soteria-bin
-  waypaper
-  overskride
-  pwvucontrol
-  pwmenu
-  networkmanager-dmenu-git
+# Boot-time LUKS2 unlock + single-password login (0 MB UI post-login)
+LOGIN_PKGS=(
+  plymouth         # Graphical dark LUKS2 unlock at boot (exits to 0 MB)
+  greetd           # ~1.5 MB daemon: [initial_session] launches mango once on boot
+  greetd-tuigreet  # Monochrome TUI fallback on logout (exits to 0 MB)
 )
 
-THEME_PKGS=(
-  adw-gtk-theme
-  dolphin
-  qt6ct
-  kvantum
-  ttf-jetbrains-mono-nerd
-  cantarell-fonts
-  ttf-ibm-plex
+# Core Linux desktop services (audio, Wi-Fi, Bluetooth, USB mounts, user dirs)
+OS_PLUMBING_PKGS=(
+  pipewire-pulse   # Pulls pipewire + wireplumber; PulseAudio compatibility
+  pipewire-alsa    # Routes ALSA apps into PipeWire
+  networkmanager   # Network daemon + built-in nmtui
+  bluez            # Bluetooth daemon (bluetoothd)
+  udisks2          # On-demand USB drive mounting in Dolphin
+  libnotify        # notify-send CLI for screenshot/toggle toasts
+  xdg-user-dirs    # Creates ~/Pictures, ~/Downloads, etc.
 )
 
-NVIM_PKGS=(
-  neovim
-  ripgrep
-  fd
+# Minimal Wayland WM & session tools
+WM_CORE_PKGS=(
+  mangowm                 # Lightweight C compositor (wlroots + SceneFX)
+  waybar                  # Event-driven status bar (zero polling scripts)
+  foot                    # Fast Wayland-native C terminal
+  fuzzel                  # Pure C app launcher + dmenu picker
+  mako                    # Tiny Wayland notification daemon
+  swaybg                  # Static wallpaper renderer
+  kanshi                  # Automatic HDMI / DP monitor hotplug profiles
+  wdisplays               # 136 KB on-demand GUI monitor arranger
+  swaylock                # Screen locker
+  swayidle                # 4-stage idle timer (dim -> lock -> DPMS -> suspend)
+  wlopm                   # Turns monitors off/on via Wayland power protocol
+  brightnessctl           # Laptop backlight control
+  playerctl               # Media play/pause/next/prev keys
+  grim                    # Wayland screenshot capture
+  slurp                   # Interactive region selector for grim
+  wl-clipboard            # wl-copy / wl-paste
+  cliphist                # Searchable clipboard history (Super+V)
+  satty                   # On-demand screenshot annotation editor
+  xdg-desktop-portal-wlr  # Screen sharing & capture portal for wlroots
+  xdg-desktop-portal-gtk  # File picker & dark-mode settings portal
+  pavucontrol             # On-demand audio mixer & device switcher (0 MB closed)
+  nm-connection-editor    # On-demand GTK Wi-Fi/VPN editor (0 MB closed)
+  bluetui                 # On-demand Bluetooth TUI in floating foot (0 MB closed)
+  lxqt-policykit          # Lightweight 92 KB GUI root auth agent
+  fd                      # Fast file finder (Super+Shift+E + Neovim telescope)
 )
 
-SHELL_PKGS=(
+# File manager & monochrome dark theming (Dolphin + GTK3/4)
+THEME_CORE_PKGS=(
+  dolphin                        # Visual file manager (Baloo disabled -> 0 MB idle)
+  kio-extras                     # Dolphin thumbnails, Trash, MTP/network IO
+  archlinux-xdg-menu             # Populates Dolphin "Open With" outside Plasma
+  kvantum                        # Qt6 dark theme engine (mono-dark)
+  adw-gtk-theme                  # Clean dark GTK3 base + our 25-line CSS overrides
+  tela-circle-icon-theme-dracula # Icon theme
+  ttf-jetbrains-mono-nerd        # Monospace + Nerd Font glyphs (foot, waybar, fuzzel)
+  cantarell-fonts                # Clean UI sans font
+  noto-fonts-emoji               # Emoji glyphs for browsers, notifications & terminal
+)
+
+MANDATORY_PKGS=(
+  "${HW_PKGS[@]}"
+  "${LOGIN_PKGS[@]}"
+  "${OS_PLUMBING_PKGS[@]}"
+  "${WM_CORE_PKGS[@]}"
+  "${THEME_CORE_PKGS[@]}"
+)
+
+# =============================================================================
+# PART 2: USER APPLICATIONS (ON TOP OF THE OS)
+# Cleanly grouped so you can install or skip each category independently.
+# =============================================================================
+
+# 2A. Shell, Editor & Dev Toolchain
+DEV_PKGS=(
   zsh
-  starship
+  starship           # Your existing zsh prompt (.config/starship/starship.toml)
+  neovim
+  git
+  github-cli
+  base-devel         # Needed for yay, treesitter parsers, avante.nvim, DKMS
+  cmake
   btop
-  eza
-  fastfetch
-  zathura
-  zathura-pdf-mupdf
+  pnpm
+  ripgrep
+  curl
+)
+DEV_AUR_PKGS=(
+  autojump           # `j` directory jumper (sourced in .config/zsh/.zshrc)
 )
 
-EXTRA_PKGS=(
-  easyeffects
-  gamemode
+# 2B. Daily Desktop Applications
+APP_PKGS=(
+  zed
+  ttf-ibm-plex       # UI font configured in zed/settings.json
+)
+APP_AUR_PKGS=(
+  zen-browser-bin
+  delta-app-bin
+)
+
+# 2C. Audio Processing & Gaming (built for linux-lts; requires [multilib])
+GAMING_PKGS=(
+  easyeffects        # Audio EQ / mic noise suppression / effects
+  lsp-plugins-lv2    # DSP plugins used by EasyEffects presets
+  gamemode           # CPU governor + AMD iGPU high-perf clock profile
+  lib32-gamemode     # 32-bit GameMode support (Steam/Wine)
+  mangohud           # Optional FPS/frame-time overlay
+  gamescope          # Wayland micro-compositor for games
+  steam
+  wine
+  linux-lts-headers  # Required so xpadneo-dkms builds against linux-lts
+)
+GAMING_AUR_PKGS=(
+  hydra-launcher-bin
+  pcsx2-git
+  xpadneo-dkms       # Xbox Bluetooth controller driver (DKMS module)
+)
+
+# 2D. Optional Visual Polish (strictly optional AUR additions)
+POLISH_AUR_PKGS=(
+  waypaper             # Visual wallpaper picker GUI for swaybg
+  bibata-cursor-theme  # Bibata-Modern-Ice cursor
+  qt6ct-kde            # Patched qt6ct if Dolphin ignores kdeglobals colors
 )
 
 # =============================================================================
-# Config groups
+# CONFIG GROUPS
 # =============================================================================
-DESKTOP_CFGS=(
+MANDATORY_CFGS=(
   mango
   waybar
   foot
@@ -99,9 +171,6 @@ DESKTOP_CFGS=(
   xdg-desktop-portal
   mimeapps.list
   xdg-terminals.list
-)
-
-THEME_CFGS=(
   dolphinrc
   baloofilerc
   kdeglobals
@@ -112,9 +181,9 @@ THEME_CFGS=(
   menus
 )
 
-NVIM_CFGS=(nvim)
-SHELL_CFGS=(zsh starship btop fastfetch zathura ncspot)
-EXTRA_CFGS=(zed easyeffects gamemode.ini)
+DEV_CFGS=(nvim zsh starship btop)
+APP_CFGS=(zed)
+GAMING_CFGS=(easyeffects gamemode.ini)
 
 MASK_USER_SERVICES=(
   nm-applet.service
@@ -126,21 +195,21 @@ MASK_USER_SERVICES=(
 )
 
 # =============================================================================
-# Helpers
+# HELPERS
 # =============================================================================
 usage() {
   cat <<'EOF'
 Usage: ./install.sh [OPTIONS]
 
-Interactive installer for packages, themes, service masking, and dotfiles.
-Each group can be installed or skipped independently; existing ~/.config
-entries are backed up safely before symlinking.
+Fresh-install script for Arch Linux (linux-lts + LUKS2/Plymouth + greetd/tuigreet + MangoWM).
+Installs the mandatory OS/WM core + yay, configures greetd single-password boot,
+links configs & wallpapers, then prompts per optional app group.
 
 Options:
-  --dry-run             Show what would be installed/linked without changing anything
-  --yes                 Accept default selections without prompting
-  --no-packages         Skip pacman/AUR package installation (configs/links only)
-  --only GROUPS         Comma-separated groups: desktop,themes,nvim,shell,extras
+  --dry-run             Preview all actions without modifying anything
+  --yes                 Accept defaults without prompting
+  --no-packages         Skip pacman/AUR installs (configs & services only)
+  --only GROUPS         Comma-separated groups: core,dev,apps,gaming,polish
   -h, --help            Show this help message
 EOF
 }
@@ -184,10 +253,7 @@ ask() {
 
 group_selected() {
   local g="$1"
-  if [[ -z "$ONLY_GROUPS" ]]; then
-    return 0
-  fi
-  [[ ",$ONLY_GROUPS," == *",$g,"* ]]
+  [[ -z "$ONLY_GROUPS" ]] || [[ ",$ONLY_GROUPS," == *",$g,"* ]]
 }
 
 detect_aur_helper() {
@@ -198,6 +264,38 @@ detect_aur_helper() {
   else
     echo ""
   fi
+}
+
+ensure_yay() {
+  if [[ -n "$(detect_aur_helper)" ]]; then
+    echo "  [ok] AUR helper detected: $(detect_aur_helper)"
+    return
+  fi
+  echo "  [yay] No AUR helper found — bootstrapping yay-bin..."
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry-run] sudo pacman -S --needed git base-devel && build yay-bin from AUR"
+    return
+  fi
+  sudo pacman -S --needed git base-devel
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  git clone https://aur.archlinux.org/yay-bin.git "$tmpdir/yay-bin"
+  (cd "$tmpdir/yay-bin" && makepkg -si --noconfirm)
+  rm -rf "$tmpdir"
+}
+
+ensure_multilib() {
+  if grep -qE '^\[multilib\]' /etc/pacman.conf; then
+    echo "  [ok] [multilib] repository already enabled."
+    return
+  fi
+  echo "  [pacman] Enabling [multilib] in /etc/pacman.conf (required for steam/lib32)..."
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry-run] uncomment [multilib] in /etc/pacman.conf && sudo pacman -Syu"
+    return
+  fi
+  sudo sed -i '/^#\[multilib\]/,/^#Include = \/etc\/pacman.d\/mirrorlist/ s/^#//' /etc/pacman.conf
+  sudo pacman -Syu
 }
 
 install_pacman_pkgs() {
@@ -212,7 +310,7 @@ install_pacman_pkgs() {
     echo "  [ok] All pacman packages already installed."
     return
   fi
-  echo "  [pacman] Missing: ${missing[*]}"
+  echo "  [pacman] Installing: ${missing[*]}"
   if [[ $DRY_RUN -eq 1 ]]; then
     echo "  [dry-run] sudo pacman -S --needed ${missing[*]}"
   else
@@ -225,8 +323,12 @@ install_aur_pkgs() {
   local helper
   helper="$(detect_aur_helper)"
   if [[ -z "$helper" ]]; then
-    echo "  [skip] Neither yay nor paru found; skipping AUR packages: ${pkgs[*]}"
-    return
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "  [dry-run] yay -S --needed ${pkgs[*]}"
+      return
+    fi
+    ensure_yay
+    helper="$(detect_aur_helper)"
   fi
   local missing=()
   for p in "${pkgs[@]}"; do
@@ -238,7 +340,7 @@ install_aur_pkgs() {
     echo "  [ok] All AUR packages already installed."
     return
   fi
-  echo "  [$helper] Missing: ${missing[*]}"
+  echo "  [$helper] Installing: ${missing[*]}"
   if [[ $DRY_RUN -eq 1 ]]; then
     echo "  [dry-run] $helper -S --needed ${missing[*]}"
   else
@@ -288,20 +390,89 @@ link_configs() {
 }
 
 apply_gsettings() {
-  if ! command -v gsettings >/dev/null 2>&1; then
-    return
+  command -v gsettings >/dev/null 2>&1 || return 0
+  local cursor="Adwaita"
+  if [[ -d "$HOME/.local/share/icons/Bibata-Modern-Ice" || -d "/usr/share/icons/Bibata-Modern-Ice" ]]; then
+    cursor="Bibata-Modern-Ice"
   fi
   if [[ $DRY_RUN -eq 1 ]]; then
-    echo "  [dry]  gsettings: color-scheme=prefer-dark, theme=adw-gtk3-dark, icon=Tela-circle-dracula, cursor=Bibata-Modern-Ice (24)"
+    echo "  [dry]  gsettings: color-scheme=prefer-dark, theme=adw-gtk3-dark, icon=Tela-circle-dracula, cursor=$cursor (24)"
+    echo "  [dry]  write ~/.config/environment.d/10-cursor.conf (XCURSOR_THEME=$cursor)"
     return
   fi
-  gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' || true
-  gsettings set org.gnome.desktop.interface gtk-theme 'adw-gtk3-dark' || true
-  gsettings set org.gnome.desktop.interface icon-theme 'Tela-circle-dracula' || true
-  gsettings set org.gnome.desktop.interface cursor-theme 'Bibata-Modern-Ice' || true
-  gsettings set org.gnome.desktop.interface cursor-size 24 || true
-  gsettings set org.gnome.desktop.interface font-name 'Cantarell 10' || true
-  echo "  [ok]   Applied GTK/cursor gsettings."
+  mkdir -p "$DEST_DIR/environment.d"
+  printf 'XCURSOR_THEME=%s\nXCURSOR_SIZE=24\n' "$cursor" > "$DEST_DIR/environment.d/10-cursor.conf"
+  local runner=(sh -c)
+  if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && command -v dbus-run-session >/dev/null 2>&1; then
+    runner=(dbus-run-session sh -c)
+  fi
+  "${runner[@]}" "
+    gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark'
+    gsettings set org.gnome.desktop.interface gtk-theme 'adw-gtk3-dark'
+    gsettings set org.gnome.desktop.interface icon-theme 'Tela-circle-dracula'
+    gsettings set org.gnome.desktop.interface cursor-theme '$cursor'
+    gsettings set org.gnome.desktop.interface cursor-size 24
+    gsettings set org.gnome.desktop.interface font-name 'Cantarell 10'
+  " || true
+  echo "  [ok]   Applied GTK/cursor gsettings (cursor: $cursor)."
+}
+
+configure_greetd() {
+  local tpl="$REPO_DIR/etc/greetd/config.toml"
+  [[ -f "$tpl" ]] || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /etc/greetd/config.toml (user=$USER, initial_session=mango, fallback=tuigreet)"
+    echo "  [dry]  sudo systemctl enable greetd.service"
+    return
+  fi
+  sudo mkdir -p /etc/greetd
+  sed "s/__USER__/$USER/g" "$tpl" | sudo tee /etc/greetd/config.toml >/dev/null
+  sudo systemctl disable sddm.service >/dev/null 2>&1 || true
+  sudo systemctl enable greetd.service
+  echo "  [ok]   Configured /etc/greetd/config.toml and enabled greetd.service."
+}
+
+configure_plymouth() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  plymouth-set-default-theme spinner (see README.md for mkinitcpio + kernel cmdline)"
+    return
+  fi
+  if command -v plymouth-set-default-theme >/dev/null 2>&1; then
+    sudo plymouth-set-default-theme spinner || true
+    echo "  [ok]   Plymouth theme set to 'spinner'. Add 'plymouth' to /etc/mkinitcpio.conf HOOKS and run 'sudo mkinitcpio -P' (see README.md)."
+  fi
+}
+
+enable_base_services() {
+  local sys_svcs=(NetworkManager.service bluetooth.service)
+  local usr_svcs=(pipewire-pulse.service wireplumber.service xdg-user-dirs.service)
+
+  for svc in "${sys_svcs[@]}"; do
+    if ! systemctl is-enabled "$svc" >/dev/null 2>&1; then
+      if [[ $DRY_RUN -eq 1 ]]; then
+        echo "  [dry]  sudo systemctl enable --now $svc"
+      else
+        sudo systemctl enable --now "$svc" || true
+      fi
+    fi
+  done
+
+  for svc in "${usr_svcs[@]}"; do
+    if ! systemctl --user is-enabled "$svc" >/dev/null 2>&1; then
+      if [[ $DRY_RUN -eq 1 ]]; then
+        echo "  [dry]  systemctl --user enable --now $svc"
+      else
+        systemctl --user enable --now "$svc" || true
+      fi
+    fi
+  done
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  xdg-user-dirs-update && mkdir -p ~/Pictures/Screenshots"
+  else
+    command -v xdg-user-dirs-update >/dev/null 2>&1 && xdg-user-dirs-update || true
+    mkdir -p "$HOME/Pictures/Screenshots"
+  fi
 }
 
 mask_bloat_services() {
@@ -316,89 +487,97 @@ mask_bloat_services() {
 }
 
 # =============================================================================
-# Main interactive flow
+# EXECUTION
 # =============================================================================
-echo "=== Minimal MangoWM Dotfiles Installer ==="
+echo "=== Arch (linux-lts + LUKS2/Plymouth + greetd) + MangoWM Installer ==="
 [[ $DRY_RUN -eq 1 ]] && echo "(dry-run mode: no changes will be made)"
+echo "Tip: on an existing system, run 'sudo pacman -Syu' first."
 echo
 
-# 1. Core Desktop
-if group_selected "desktop"; then
-  echo "[1/5] Core Wayland Desktop (mango, waybar, foot, kanshi, fuzzel, mako, swayidle, swaylock, satty, portals, defaults)"
-  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install missing core pacman packages?" "y"; then
-    install_pacman_pkgs "${CORE_PKGS[@]}"
-  fi
-  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install optional AUR lightweight GUIs (soteria, waypaper, overskride, pwvucontrol, pwmenu, networkmanager-dmenu)?" "y"; then
-    install_aur_pkgs "${AUR_GUI_PKGS[@]}"
-  fi
-  if ask "  Symlink core desktop, portal & default-app configs into ~/.config?" "y"; then
-    link_configs "${DESKTOP_CFGS[@]}"
-  fi
-  if ask "  Mask idle-bloat user services (nm-applet, udiskie, at-spi, gnome-keyring)?" "y"; then
-    mask_bloat_services
-  fi
-  echo
-fi
-
-# 2. Themes, Dolphin & Qt/GTK
-if group_selected "themes"; then
-  echo "[2/5] Themes, Dolphin & Qt6/GTK3/GTK4 (adw-gtk3-dark + mono-dark CSS/Kvantum, kdeglobals, Tela-circle-dracula, Bibata-Modern-Ice)"
-  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install missing Dolphin, GTK/Qt & font packages?" "y"; then
-    install_pacman_pkgs "${THEME_PKGS[@]}"
-    if [[ ! -d "$HOME/.local/share/icons/Tela-circle-dracula" ]] && ! pacman -Qi tela-circle-icon-theme-all >/dev/null 2>&1; then
-      if ask "  Install Tela-circle icon theme from pacman?" "y"; then
-        install_pacman_pkgs tela-circle-icon-theme-all
-      fi
+# --- PART 1: Mandatory OS, Login & Desktop Core ---
+if group_selected "core"; then
+  echo "[1/5] Mandatory OS Plumbing, Plymouth/greetd & MangoWM Core"
+  if [[ $SKIP_PACKAGES -eq 0 ]]; then
+    install_pacman_pkgs "${MANDATORY_PKGS[@]}"
+    if ! pacman -Qi qt6ct >/dev/null 2>&1; then
+      install_pacman_pkgs qt6ct
     fi
-    if [[ ! -d "$HOME/.local/share/icons/Bibata-Modern-Ice" ]] && ! pacman -Qi bibata-cursor-theme >/dev/null 2>&1; then
-      if ask "  Install Bibata cursor theme from AUR?" "y"; then
-        install_aur_pkgs bibata-cursor-theme
-      fi
-    fi
+    ensure_yay
   fi
-  if ask "  Symlink Dolphin, Qt/Kvantum & GTK 3/4 dark configs + apply gsettings?" "y"; then
-    link_configs "${THEME_CFGS[@]}"
-    apply_gsettings
-  fi
+  link_configs "${MANDATORY_CFGS[@]}"
+  link_one "$REPO_DIR/wallpapers" "$HOME/Pictures/Wallpapers" "wallpapers"
+  apply_gsettings
+  configure_greetd
+  configure_plymouth
+  enable_base_services
+  mask_bloat_services
   echo
 fi
 
-# 3. Neovim
-if group_selected "nvim"; then
-  echo "[3/5] Neovim configuration (.config/nvim)"
-  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install missing Neovim packages (neovim, ripgrep, fd)?" "y"; then
-    install_pacman_pkgs "${NVIM_PKGS[@]}"
+# --- PART 2A: Shell, Editor & Dev Toolchain ---
+if group_selected "dev"; then
+  echo "[2/5] Dev & Shell (zsh + starship prompt, neovim, git, gh, base-devel, cmake, btop, pnpm, autojump)"
+  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install Dev & Shell packages (official + autojump from AUR)?" "y"; then
+    install_pacman_pkgs "${DEV_PKGS[@]}"
+    install_aur_pkgs "${DEV_AUR_PKGS[@]}"
   fi
-  if ask "  Symlink Neovim config?" "y"; then
-    link_configs "${NVIM_CFGS[@]}"
-  fi
-  echo
-fi
-
-# 4. Shell & CLI tools
-if group_selected "shell"; then
-  echo "[4/5] Shell & CLI tools (zsh, starship, btop, fastfetch, zathura, ncspot, .gitconfig)"
-  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install missing shell/CLI packages?" "y"; then
-    install_pacman_pkgs "${SHELL_PKGS[@]}"
-  fi
-  if ask "  Symlink zsh, starship, btop, fastfetch, zathura & ncspot configs?" "y"; then
-    link_configs "${SHELL_CFGS[@]}"
-    echo "  [note] Put local API keys in ~/.config/zsh/secrets.zsh (untracked by git)."
-  fi
-  if ask "  Symlink ~/.gitconfig?" "y"; then
+  if ask "  Symlink ~/.zshenv, .config/zsh, starship, nvim, btop & ~/.gitconfig?" "y"; then
+    link_one "$REPO_DIR/.zshenv" "$HOME/.zshenv" "zshenv"
+    link_configs "${DEV_CFGS[@]}"
     link_one "$REPO_DIR/.gitconfig" "$HOME/.gitconfig" "gitconfig"
+    echo "  [note] Put local API keys in ~/.config/zsh/secrets.zsh (gitignored)."
+    if [[ "${SHELL:-}" != */zsh ]] && command -v zsh >/dev/null 2>&1; then
+      if [[ $DRY_RUN -eq 1 ]]; then
+        echo "  [dry]  chsh -s /bin/zsh"
+      elif ask "  Set zsh as your default login shell?" "y"; then
+        chsh -s /bin/zsh
+      fi
+    fi
   fi
   echo
 fi
 
-# 5. Extras
-if group_selected "extras"; then
-  echo "[5/5] Extras (zed, easyeffects, gamemode.ini)"
-  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install EasyEffects & GameMode if missing?" "n"; then
-    install_pacman_pkgs "${EXTRA_PKGS[@]}"
+# --- PART 2B: Daily Desktop Apps ---
+if group_selected "apps"; then
+  echo "[3/5] Daily Apps (zed, zen-browser, delta)"
+  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install Zed, Zen Browser & Delta?" "y"; then
+    install_pacman_pkgs "${APP_PKGS[@]}"
+    install_aur_pkgs "${APP_AUR_PKGS[@]}"
   fi
-  if ask "  Symlink Zed, EasyEffects & GameMode configs?" "y"; then
-    link_configs "${EXTRA_CFGS[@]}"
+  if ask "  Symlink Zed config?" "y"; then
+    link_configs "${APP_CFGS[@]}"
+  fi
+  echo
+fi
+
+# --- PART 2C: Audio Processing & Gaming (linux-lts) ---
+if group_selected "gaming"; then
+  echo "[4/5] Audio & Gaming (easyeffects, gamemode, mangohud, gamescope, steam, wine, hydra, pcsx2, xpadneo + linux-lts-headers)"
+  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Enable [multilib] and install Audio & Gaming packages?" "y"; then
+    ensure_multilib
+    install_pacman_pkgs "${GAMING_PKGS[@]}"
+    install_aur_pkgs "${GAMING_AUR_PKGS[@]}"
+    if getent group gamemode >/dev/null 2>&1 && ! id -nG "$USER" | grep -qw gamemode; then
+      if [[ $DRY_RUN -eq 1 ]]; then
+        echo "  [dry]  sudo usermod -aG gamemode $USER"
+      else
+        sudo usermod -aG gamemode "$USER"
+        echo "  [ok]   Added $USER to gamemode group."
+      fi
+    fi
+  fi
+  if ask "  Symlink EasyEffects & GameMode configs?" "y"; then
+    link_configs "${GAMING_CFGS[@]}"
+  fi
+  echo
+fi
+
+# --- PART 2D: Optional Visual Polish ---
+if group_selected "polish"; then
+  echo "[5/5] Optional Visual Polish (waypaper, bibata-cursor-theme, qt6ct-kde)"
+  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install optional AUR polish packages?" "n"; then
+    install_aur_pkgs "${POLISH_AUR_PKGS[@]}"
+    apply_gsettings
   fi
   echo
 fi

@@ -1,3 +1,8 @@
+# Automatic HDMI / DisplayPort / laptop output profiles.
+# Note: if you plug into a 60 Hz TV/projector on HDMI-A-1, replace "HDMI-A-1"
+# in hdmi_external with your desk monitor's Make/Model from `wlr-randr`, and
+# add a fallback `output HDMI-A-1 enable position 0,0 scale 1` profile below it.
+
 profile hdmi_external {
     output eDP-1 disable
     output HDMI-A-1 enable mode 1920x1080@120.00 position 0,0 scale 1

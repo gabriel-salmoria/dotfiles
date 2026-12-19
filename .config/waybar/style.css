@@ -29,7 +29,6 @@ window#waybar {
 }
 
 #workspaces,
-#window,
 #clock,
 #tray,
 #backlight,
@@ -65,16 +64,6 @@ window#waybar {
 #workspaces button:hover {
   color: @fg-bright;
   background-color: @surface;
-}
-
-#window {
-  color: @muted;
-}
-
-window#waybar.empty #window {
-  background: transparent;
-  border: none;
-  padding: 0;
 }
 
 #clock {

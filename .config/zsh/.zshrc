@@ -45,5 +45,8 @@ command -v starship >/dev/null && eval "$(starship init zsh)"
 # Node version manager (fnm)
 command -v fnm >/dev/null && eval "$(fnm env --use-on-cd)"
 
+# Directory jumping (autojump -> `j`)
+[ -r /usr/share/autojump/autojump.zsh ] && source /usr/share/autojump/autojump.zsh
+
 # Local untracked secrets (API keys, etc. — never committed to git)
 [ -r "${ZDOTDIR:-$HOME/.config/zsh}/secrets.zsh" ] && source "${ZDOTDIR:-$HOME/.config/zsh}/secrets.zsh"

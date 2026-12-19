@@ -1,0 +1,29 @@
+version = 2
+
+[global]
+allow_fp16 = true
+log_level = "info"
+
+[[profile]]
+active_in = [ "vkcube", "vkcubepp" ]
+color_space = "srgb"
+flow_scale = 0.85
+multiplier = 4
+name = "4x FG / 85% [Performance]"
+override_present_mode = true
+pacing_mode = "vsync"
+performance_mode = true
+preserve_swapchain_image_count = false
+transfer_function = "srgb"
+
+[[profile]]
+active_in = "GenshinImpact.exe"
+color_space = "srgb"
+flow_scale = 1.0
+multiplier = 2
+name = "2x FG / 100%"
+override_present_mode = true
+pacing_mode = "vsync"
+performance_mode = false
+preserve_swapchain_image_count = false
+transfer_function = "srgb"

@@ -1,23 +1,9 @@
 [Added Associations]
-application/pdf=zen.desktop;org.pwmt.zathura.desktop;libreoffice-draw.desktop;
-text/plain=nvim.desktop;vim.desktop;libreoffice-writer.desktop;dev.zed.Zed.desktop;
-x-scheme-handler/mailto=userapp-Thunderbird-Y3VMW3.desktop;
-x-scheme-handler/mid=userapp-Thunderbird-Y3VMW3.desktop;
-message/rfc822=userapp-Thunderbird-Y3VMW3.desktop;
-x-scheme-handler/net.thunderbird=userapp-Thunderbird-1074W3.desktop;
-x-scheme-handler/antigravity=antigravity.desktop;
+application/pdf=zen.desktop;
+text/plain=nvim.desktop;dev.zed.Zed.desktop;
 
 [Default Applications]
-application/pdf=zen.desktop;
+application/pdf=zen.desktop
 inode/directory=org.kde.dolphin.desktop
-text/plain=nvim.desktop;
-x-scheme-handler/claude-cli=claude-code-url-handler.desktop
-x-scheme-handler/postman=Postman.desktop
-x-scheme-handler/mailto=userapp-Thunderbird-Y3VMW3.desktop
-x-scheme-handler/mid=userapp-Thunderbird-Y3VMW3.desktop
-message/rfc822=userapp-Thunderbird-Y3VMW3.desktop
-x-scheme-handler/net.thunderbird=userapp-Thunderbird-1074W3.desktop
+text/plain=nvim.desktop
 x-scheme-handler/hydralauncher=hydralauncher.desktop
-x-scheme-handler/nxm=vortex.desktop
-x-scheme-handler/nxm-protocol=vortex.desktop
-x-scheme-handler/antigravity=antigravity.desktop
