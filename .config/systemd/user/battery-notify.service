@@ -1,0 +1,7 @@
+[Unit]
+Description=Zero-overhead stateful battery threshold check
+ConditionPathExists=/usr/local/bin/battery-notify
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/battery-notify

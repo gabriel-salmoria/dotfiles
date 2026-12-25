@@ -1,0 +1,4 @@
+# Early OOM protection for 7.1 GiB RAM + 7.1 GiB zram0 (~0.4 MiB RSS, 0% idle CPU).
+# Triggers only when BOTH MemAvailable <= 5% (~360 MiB) AND free zram <= 15% (before thrashing).
+# Kills only the single worst PID (preferring browser/Electron renderers), never the desktop shell.
+EARLYOOM_ARGS="-r 0 -m 5,3 -s 15,8 --prefer '(^|/)(helium|chromium|chrome|electron|antigravity|Web Content|Isolated Web|java|node)$' --avoid '(^|/)(mango|waybar|mako|foot|iwd|dbus-broker|systemd|greetd|swaylock|polkit-wl)$'"

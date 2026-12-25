@@ -1,0 +1,9 @@
+# Allow desktop wheel users 1-click WireGuard profile switching via wg-switch
+# (import/remove intentionally excluded and still require an interactive sudo password).
+%wheel ALL=(root) NOPASSWD: /usr/local/bin/wg-switch list, \
+  /usr/local/bin/wg-switch ping, \
+  /usr/local/bin/wg-switch down, \
+  /usr/local/bin/wg-switch fastest, \
+  /usr/local/bin/wg-switch toggle, \
+  /usr/local/bin/wg-switch quick, \
+  /usr/local/bin/wg-switch up *

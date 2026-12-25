@@ -1,0 +1,604 @@
+#!/usr/bin/env bash
+# Zero-overhead WireGuard / Proton VPN controller + Waybar status emitter (0 MB idle).
+#
+# Non-root read-only:
+#   wg-switch status                 -> Waybar JSON (reads /sys/class/net + public index)
+#
+# Passwordless via /etc/sudoers.d/wg-switch:
+#   wg-switch list                   -> TSV: active\tname\tcc\tlabel\tendpoint_ip
+#   wg-switch ping                   -> parallel direct-ISP latency probe (TSV: name\tms)
+#   wg-switch up <name>              -> switch/connect WireGuard profile
+#   wg-switch down                   -> disconnect active WireGuard tunnel
+#   wg-switch fastest                -> probe all profiles & connect lowest-latency one
+#   wg-switch toggle                 -> down if active, else last-used or fastest
+#   wg-switch quick                  -> down if active, else fastest (Waybar right-click)
+#
+# Admin (explicit sudo password):
+#   sudo wg-switch import <files...> -> sanitize, validate, install 0600 into /etc/wireguard/
+#   sudo wg-switch remove <name>     -> disconnect & delete profile
+
+set -euo pipefail
+
+WG_DIR="/etc/wireguard"
+STATE_DIR="/var/lib/wg-switch"
+INDEX="$STATE_DIR/profiles.tsv"
+LAST_FILE="$STATE_DIR/last"
+
+signal_waybar() {
+    /usr/bin/pkill -x -RTMIN+10 waybar 2>/dev/null || true
+}
+
+send_note() {
+    local title="$1" body="$2" icon="${3:-network-vpn}"
+    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        local bus rt uid user
+        for bus in /run/user/*/bus; do
+            [[ -S "$bus" ]] || continue
+            rt="${bus%/bus}"
+            uid="${rt##*/}"
+            [[ "$uid" =~ ^[0-9]+$ ]] || continue
+            user="$(id -nu "$uid" 2>/dev/null || true)"
+            [[ -n "$user" ]] || continue
+            runuser -u "$user" -- env \
+                XDG_RUNTIME_DIR="$rt" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" \
+                notify-send -a VPN \
+                -h "string:x-canonical-private-synchronous:vpn" \
+                -i "$icon" -t 2600 "$title" "$body" >/dev/null 2>&1 || true
+            break
+        done
+    else
+        notify-send -a VPN \
+            -h "string:x-canonical-private-synchronous:vpn" \
+            -i "$icon" -t 2600 "$title" "$body" >/dev/null 2>&1 || true
+    fi
+}
+
+valid_name() {
+    [[ "${1:-}" =~ ^[A-Za-z0-9_-]{1,15}$ ]]
+}
+
+active_iface() {
+    local ue iface
+    for ue in /sys/class/net/*/uevent; do
+        [[ -r "$ue" ]] || continue
+        if grep -qx 'DEVTYPE=wireguard' "$ue" 2>/dev/null; then
+            iface="${ue#/sys/class/net/}"
+            printf '%s\n' "${iface%/uevent}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+country_name() {
+    case "$1" in
+        BR) echo "Brazil" ;;
+        US) echo "United States" ;;
+        US-FL) echo "Florida" ;;
+        US-NY) echo "New York" ;;
+        US-NJ) echo "New Jersey" ;;
+        US-TX) echo "Texas" ;;
+        US-CA) echo "California" ;;
+        US-GA) echo "Georgia" ;;
+        US-VA) echo "Virginia" ;;
+        US-IL) echo "Illinois" ;;
+        US-WA) echo "Washington" ;;
+        US-CO) echo "Colorado" ;;
+        US-AZ) echo "Arizona" ;;
+        US-UT) echo "Utah" ;;
+        US-MI) echo "Michigan" ;;
+        NL) echo "Netherlands" ;;
+        CH) echo "Switzerland" ;;
+        DE) echo "Germany" ;;
+        GB|UK) echo "United Kingdom" ;;
+        FR) echo "France" ;;
+        JP) echo "Japan" ;;
+        CA) echo "Canada" ;;
+        AR) echo "Argentina" ;;
+        CL) echo "Chile" ;;
+        CO) echo "Colombia" ;;
+        MX) echo "Mexico" ;;
+        ES) echo "Spain" ;;
+        PT) echo "Portugal" ;;
+        IT) echo "Italy" ;;
+        SE) echo "Sweden" ;;
+        NO) echo "Norway" ;;
+        FI) echo "Finland" ;;
+        DK) echo "Denmark" ;;
+        PL) echo "Poland" ;;
+        RO) echo "Romania" ;;
+        IE) echo "Ireland" ;;
+        AT) echo "Austria" ;;
+        BE) echo "Belgium" ;;
+        CZ) echo "Czechia" ;;
+        SG) echo "Singapore" ;;
+        AU) echo "Australia" ;;
+        KR) echo "South Korea" ;;
+        TW) echo "Taiwan" ;;
+        HK) echo "Hong Kong" ;;
+        IN) echo "India" ;;
+        IS) echo "Iceland" ;;
+        *)  echo "$1" ;;
+    esac
+}
+
+# Parse safe display metadata (zero secrets) from a WireGuard .conf file
+# Output: name\tcc\tlabel\tendpoint_ip
+parse_conf_meta() {
+    local file="$1"
+    local name="${file##*/}"
+    name="${name%.conf}"
+
+    local section="" peer_tag="" key_name="" ep_raw="" line trimmed
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+        [[ -n "$trimmed" ]] || continue
+
+        if [[ "$trimmed" =~ ^\[([A-Za-z]+)\]$ ]]; then
+            section="${BASH_REMATCH[1]}"
+            continue
+        fi
+        if [[ "$trimmed" == \#* ]]; then
+            local c="${trimmed#\#}"
+            c="${c#"${c%%[![:space:]]*}"}"
+            if [[ "$section" == "Peer" && -z "$peer_tag" ]]; then
+                peer_tag="$c"
+            elif [[ "$section" == "Interface" && "$c" == "Key for "* && -z "$key_name" ]]; then
+                key_name="${c#Key for }"
+            fi
+            continue
+        fi
+        if [[ "$section" == "Peer" && -z "$ep_raw" && "$trimmed" =~ ^[Ee]ndpoint[[:space:]]*=[[:space:]]*(.+)$ ]]; then
+            ep_raw="${BASH_REMATCH[1]}"
+        fi
+    done < "$file"
+
+    # Extract host IP from Endpoint (IPv4:port or [IPv6]:port)
+    local ep_ip=""
+    if [[ "$ep_raw" =~ ^\[([^]]+)\]:[0-9]+$ ]]; then
+        ep_ip="${BASH_REMATCH[1]}"
+    elif [[ "$ep_raw" =~ ^([^:]+):[0-9]+$ ]]; then
+        ep_ip="${BASH_REMATCH[1]}"
+    else
+        ep_ip="$ep_raw"
+    fi
+
+    # Determine 2-letter country code + clean label
+    local cc="" region="" num="" label=""
+    if [[ "$peer_tag" =~ ^([A-Z]{2})-([A-Z]{2})#([0-9]+) ]]; then
+        cc="${BASH_REMATCH[1]}"
+        region="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+        num="${BASH_REMATCH[3]}"
+        label="$(country_name "$region") #$num"
+    elif [[ "$peer_tag" =~ ^([A-Z]{2})-[A-Za-z]+#([0-9]+) ]]; then
+        cc="${BASH_REMATCH[1]}"
+        num="${BASH_REMATCH[2]}"
+        label="$(country_name "$cc") #$num"
+    elif [[ "$peer_tag" =~ ^([A-Z]{2})#([0-9]+) ]]; then
+        cc="${BASH_REMATCH[1]}"
+        num="${BASH_REMATCH[2]}"
+        label="$(country_name "$cc") #$num"
+    elif [[ "$name" =~ ^(wg-)?([A-Za-z]{2})[-_]([A-Za-z]{2})[-_]?([0-9]+)?$ ]]; then
+        cc="${BASH_REMATCH[2]^^}"
+        local st="${BASH_REMATCH[3]^^}"
+        num="${BASH_REMATCH[4]}"
+        local reg_name
+        reg_name="$(country_name "${cc}-${st}")"
+        if [[ "$reg_name" != "${cc}-${st}" ]]; then
+            label="$reg_name${num:+ #$num}"
+        else
+            label="$(country_name "$cc") · ${BASH_REMATCH[3]}${num:+ #$num}"
+        fi
+    elif [[ "$name" =~ ^(wg-)?([A-Za-z]{2})([-_](.+))?$ ]]; then
+        cc="${BASH_REMATCH[2]^^}"
+        local rest="${BASH_REMATCH[4]:-}"
+        if [[ "$rest" =~ ^[0-9]+$ ]]; then
+            label="$(country_name "$cc") #$rest"
+        elif [[ -n "$rest" ]]; then
+            label="$(country_name "$cc") · $rest"
+        else
+            label="$(country_name "$cc")"
+        fi
+    else
+        cc="WG"
+        label="${key_name:-$name}"
+    fi
+
+    # Sanitize tabs/newlines
+    label="${label//$'\t'/ }"
+    ep_ip="${ep_ip//$'\t'/ }"
+    printf '%s\t%s\t%s\t%s\n' "$name" "$cc" "$label" "$ep_ip"
+}
+
+is_safe_conf() {
+    local f="$1"
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    # Must be root-owned and not group/world writable
+    local owner perms
+    owner="$(stat -c '%u' "$f" 2>/dev/null || echo 1)"
+    perms="$(stat -c '%a' "$f" 2>/dev/null || echo 777)"
+    [[ "$owner" == "0" ]] || return 1
+    [[ "$perms" == "600" || "$perms" == "400" ]] || return 1
+    # Reject hook directives so passwordless sudo can never execute arbitrary commands
+    if grep -qiE '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown|SaveConfig)[[:space:]]*=' "$f"; then
+        return 1
+    fi
+    return 0
+}
+
+rebuild_index() {
+    mkdir -p "$STATE_DIR"
+    chmod 755 "$STATE_DIR"
+    local tmp
+    tmp="$(mktemp "$STATE_DIR/.profiles.XXXXXX")"
+    shopt -s nullglob
+    local f
+    for f in "$WG_DIR"/*.conf; do
+        is_safe_conf "$f" || continue
+        local base="${f##*/}"
+        base="${base%.conf}"
+        valid_name "$base" || continue
+        parse_conf_meta "$f" >> "$tmp"
+    done
+    shopt -u nullglob
+    # Sort cleanly by country code, then name (natural version sort)
+    LC_ALL=C sort -t $'\t' -k2,2 -k1,1V -o "$tmp" "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$INDEX"
+}
+
+lookup_meta() {
+    local target="$1"
+    if [[ -r "$INDEX" ]]; then
+        awk -F '\t' -v k="$target" '$1 == k { print $2 "\t" $3 "\t" $4; exit }' "$INDEX"
+    fi
+}
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
+cmd_status() {
+    local cur=""
+    cur="$(active_iface 2>/dev/null || true)"
+    if [[ -n "$cur" ]]; then
+        local cc="" label="" ep=""
+        IFS=$'\t' read -r cc label ep < <(lookup_meta "$cur") || true
+        if [[ -z "$cc" ]]; then
+            if [[ "$cur" =~ ^(wg-)?([A-Za-z]{2})($|[-_]) ]]; then
+                cc="${BASH_REMATCH[2]^^}"
+            else
+                cc="ON"
+            fi
+        fi
+        [[ -n "$label" ]] || label="$cur"
+        printf '{"text":"󰖂 %s","class":"connected","tooltip":"VPN: %s (%s)\\nClick: servers\\nRight-click: disconnect"}\n' \
+            "$(json_escape "$cc")" "$(json_escape "$label")" "$(json_escape "$cur")"
+    else
+        local cnt=0
+        if [[ -r "$INDEX" ]]; then
+            cnt="$(wc -l < "$INDEX" 2>/dev/null || echo 0)"
+        fi
+        if [[ "$cnt" -gt 0 ]]; then
+            printf '{"text":"󰒙","class":"disconnected","tooltip":"VPN: Off (%d servers)\\nClick: servers\\nRight-click: fastest"}\n' "$cnt"
+        else
+            printf '{"text":"󰒙","class":"disconnected","tooltip":"VPN: Off (no configs)\\nRun: sudo wg-switch import ~/Downloads/*.conf"}\n'
+        fi
+    fi
+}
+
+require_root_nopass() {
+    if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+        exec sudo -n /usr/local/bin/wg-switch "$@"
+    fi
+}
+
+cmd_list() {
+    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        rebuild_index
+    elif sudo -n /usr/local/bin/wg-switch list 2>/dev/null; then
+        return 0
+    fi
+    local cur=""
+    cur="$(active_iface 2>/dev/null || true)"
+    [[ -r "$INDEX" ]] || return 0
+    local name cc label ep flag
+    while IFS=$'\t' read -r name cc label ep; do
+        [[ -n "$name" ]] || continue
+        flag=0
+        [[ "$name" == "$cur" ]] && flag=1
+        printf '%s\t%s\t%s\t%s\t%s\n' "$flag" "$name" "$cc" "$label" "$ep"
+    done < "$INDEX"
+}
+
+cmd_ping() {
+    require_root_nopass ping
+    rebuild_index
+    [[ -s "$INDEX" ]] || return 0
+
+    local cur="" fwmark=""
+    cur="$(active_iface 2>/dev/null || true)"
+    if [[ -n "$cur" ]] && command -v wg >/dev/null 2>&1; then
+        fwmark="$(wg show "$cur" fwmark 2>/dev/null || true)"
+        if [[ -n "$fwmark" && "$fwmark" != "off" ]]; then
+            fwmark="$((fwmark))"
+        else
+            fwmark=""
+        fi
+    fi
+
+    local tmpdir
+    tmpdir="$(mktemp -d)"
+    trap 'rm -rf "$tmpdir"' RETURN
+
+    local name cc label ep
+    local -A seen_ip=()
+    local pids=()
+    while IFS=$'\t' read -r name cc label ep; do
+        [[ -n "$name" && -n "$ep" ]] || continue
+        [[ -n "${seen_ip[$ep]:-}" ]] && continue
+        seen_ip["$ep"]=1
+        local ep_key="${ep//[^A-Za-z0-9_.-]/_}"
+        (
+            local ms="-1" out=""
+            if [[ -n "$fwmark" ]]; then
+                out="$(ping -n -c 1 -W 1 -m "$fwmark" "$ep" 2>/dev/null || true)"
+            else
+                out="$(ping -n -c 1 -W 1 "$ep" 2>/dev/null || true)"
+            fi
+            if [[ "$out" =~ time=([0-9]+(\.[0-9]+)?) ]]; then
+                ms="$(awk -v v="${BASH_REMATCH[1]}" 'BEGIN { printf "%d", (v + 0.5) }')"
+                [[ "$ms" -lt 1 ]] && ms=1
+            fi
+            printf '%s\n' "$ms" > "$tmpdir/$ep_key"
+        ) &
+        pids+=("$!")
+    done < "$INDEX"
+
+    local pid
+    for pid in "${pids[@]}"; do
+        wait "$pid" 2>/dev/null || true
+    done
+
+    while IFS=$'\t' read -r name cc label ep; do
+        local ep_key="${ep//[^A-Za-z0-9_.-]/_}"
+        if [[ -r "$tmpdir/$ep_key" ]]; then
+            printf '%s\t%s\n' "$name" "$(cat "$tmpdir/$ep_key")"
+        else
+            printf '%s\t-1\n' "$name"
+        fi
+    done < "$INDEX"
+}
+
+cmd_down() {
+    require_root_nopass down
+    local cur=""
+    cur="$(active_iface 2>/dev/null || true)"
+    if [[ -z "$cur" ]]; then
+        signal_waybar
+        return 0
+    fi
+    wg-quick down "$cur" >/dev/null 2>&1 || ip link delete dev "$cur" 2>/dev/null || true
+    signal_waybar
+    send_note "VPN" "Disconnected" "network-vpn-disconnected"
+}
+
+cmd_up() {
+    local target="${1:-}"
+    valid_name "$target" || { echo "Invalid profile name: $target" >&2; exit 2; }
+    require_root_nopass up "$target"
+
+    local conf="$WG_DIR/${target}.conf"
+    is_safe_conf "$conf" || { echo "Unsafe or missing config: $conf" >&2; exit 1; }
+    rebuild_index
+
+    local cur=""
+    cur="$(active_iface 2>/dev/null || true)"
+    if [[ "$cur" == "$target" ]]; then
+        signal_waybar
+        return 0
+    fi
+    if [[ -n "$cur" ]]; then
+        wg-quick down "$cur" >/dev/null 2>&1 || ip link delete dev "$cur" 2>/dev/null || true
+    fi
+
+    if ! wg-quick up "$target" >/dev/null 2>&1; then
+        wg-quick down "$target" >/dev/null 2>&1 || true
+        signal_waybar
+        send_note "VPN" "Failed to connect ($target)" "network-vpn-disconnected"
+        exit 1
+    fi
+
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$target" > "$LAST_FILE"
+    chmod 644 "$LAST_FILE"
+
+    local cc="" label="" ep=""
+    IFS=$'\t' read -r cc label ep < <(lookup_meta "$target") || true
+    [[ -n "$label" ]] || label="$target"
+
+    signal_waybar
+    send_note "VPN" "Connected · $label" "network-vpn"
+}
+
+cmd_fastest() {
+    require_root_nopass fastest
+    rebuild_index
+    [[ -s "$INDEX" ]] || { echo "No WireGuard configs imported." >&2; exit 1; }
+
+    local best="" best_ms=999999 name ms
+    while IFS=$'\t' read -r name ms; do
+        if [[ "$ms" =~ ^[0-9]+$ && "$ms" -gt 0 && "$ms" -lt "$best_ms" ]]; then
+            best_ms="$ms"
+            best="$name"
+        fi
+    done < <(cmd_ping)
+
+    if [[ -z "$best" ]]; then
+        # Fallback to first configured profile if ICMP is blocked on current Wi-Fi
+        best="$(head -n 1 "$INDEX" | cut -f1)"
+    fi
+    [[ -n "$best" ]] || exit 1
+
+    local cur=""
+    cur="$(active_iface 2>/dev/null || true)"
+    if [[ "$cur" == "$best" ]]; then
+        local cc="" label="" ep=""
+        IFS=$'\t' read -r cc label ep < <(lookup_meta "$best") || true
+        signal_waybar
+        send_note "VPN" "Fastest · ${label:-$best} (${best_ms} ms)" "network-vpn"
+        return 0
+    fi
+    cmd_up "$best"
+}
+
+cmd_toggle() {
+    require_root_nopass toggle
+    local cur=""
+    cur="$(active_iface 2>/dev/null || true)"
+    if [[ -n "$cur" ]]; then
+        cmd_down
+        return 0
+    fi
+    local last=""
+    if [[ -r "$LAST_FILE" ]]; then
+        read -r last < "$LAST_FILE" || true
+    fi
+    if valid_name "$last" && is_safe_conf "$WG_DIR/${last}.conf"; then
+        cmd_up "$last"
+    else
+        cmd_fastest
+    fi
+}
+
+cmd_quick() {
+    require_root_nopass quick
+    local cur=""
+    cur="$(active_iface 2>/dev/null || true)"
+    if [[ -n "$cur" ]]; then
+        cmd_down
+    else
+        cmd_fastest
+    fi
+}
+
+sanitize_import_name() {
+    local file="$1"
+    local raw="${file##*/}"
+    raw="${raw%.conf}"
+    raw="${raw#wg-}"
+    raw="${raw#protonvpn-}"
+    raw="${raw#proton-}"
+    raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9_-' '-')"
+    raw="${raw#-}"
+    raw="${raw%-}"
+    # If filename exceeded Linux's 15-char interface limit, prefer Proton's [Peer] tag (e.g. BR#45 -> br-45)
+    if [[ ${#raw} -gt 15 || -z "$raw" ]]; then
+        local peer_tag=""
+        peer_tag="$(awk '/^\[Peer\]/{p=1;next} p && /^[[:space:]]*#/{sub(/^[[:space:]]*#[[:space:]]*/,""); print; exit}' "$file" 2>/dev/null | tr -d '\r')"
+        if [[ "$peer_tag" =~ ^([A-Za-z]{2}(-[A-Za-z]{2})?)#([0-9]+) ]]; then
+            raw="${BASH_REMATCH[1],,}-${BASH_REMATCH[3]}"
+        fi
+    fi
+    raw="${raw:0:15}"
+    raw="${raw%-}"
+    [[ -n "$raw" ]] || raw="wg0"
+    printf '%s\n' "$raw"
+}
+
+cmd_import() {
+    if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+        echo "Run with sudo: sudo wg-switch import <file.conf ... | dir>" >&2
+        exit 1
+    fi
+    [[ $# -ge 1 ]] || { echo "Usage: sudo wg-switch import <file.conf ... | dir>" >&2; exit 2; }
+
+    mkdir -p "$WG_DIR"
+    chmod 700 "$WG_DIR"
+
+    local files=() arg f
+    shopt -s nullglob
+    for arg in "$@"; do
+        if [[ -d "$arg" ]]; then
+            for f in "$arg"/*.conf; do files+=("$f"); done
+        elif [[ -f "$arg" ]]; then
+            files+=("$arg")
+        else
+            echo "  [skip] Not found: $arg" >&2
+        fi
+    done
+    shopt -u nullglob
+
+    if [[ ${#files[@]} -eq 0 ]]; then
+        echo "No .conf files found." >&2
+        exit 1
+    fi
+
+    local imported=0
+    for f in "${files[@]}"; do
+        if ! grep -q '^\[Interface\]' "$f" || ! grep -q '^\[Peer\]' "$f" || \
+           ! grep -qiE '^[[:space:]]*PrivateKey[[:space:]]*=' "$f" || \
+           ! grep -qiE '^[[:space:]]*Endpoint[[:space:]]*=' "$f"; then
+            echo "  [skip] Not a valid WireGuard config: $f" >&2
+            continue
+        fi
+
+        local name dst tmp
+        name="$(sanitize_import_name "$f")"
+        dst="$WG_DIR/${name}.conf"
+
+        # Strip CR and any PreUp/PostUp/PreDown/PostDown/SaveConfig directives
+        tmp="$(mktemp)"
+        sed 's/\r$//' "$f" | grep -viE '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown|SaveConfig)[[:space:]]*=' > "$tmp"
+        install -Dm600 -o root -g root "$tmp" "$dst"
+        rm -f "$tmp"
+
+        local meta cc label ep
+        IFS=$'\t' read -r _ cc label ep < <(parse_conf_meta "$dst")
+        printf '  [ok] %-15s  %-2s  %-24s  (%s)\n' "$name" "$cc" "$label" "$ep"
+        imported=$((imported + 1))
+    done
+
+    rebuild_index
+    signal_waybar
+    echo "Imported $imported profile(s) into $WG_DIR."
+}
+
+cmd_remove() {
+    if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+        echo "Run with sudo: sudo wg-switch remove <profile>" >&2
+        exit 1
+    fi
+    local target="${1:-}"
+    valid_name "$target" || { echo "Invalid profile name: $target" >&2; exit 2; }
+    local cur=""
+    cur="$(active_iface 2>/dev/null || true)"
+    [[ "$cur" == "$target" ]] && cmd_down
+    rm -f "$WG_DIR/${target}.conf"
+    rebuild_index
+    signal_waybar
+    echo "Removed $target."
+}
+
+case "${1:-status}" in
+    status)  cmd_status ;;
+    list)    cmd_list ;;
+    ping)    cmd_ping ;;
+    up)      [[ $# -eq 2 ]] || exit 2; cmd_up "$2" ;;
+    down)    cmd_down ;;
+    fastest) cmd_fastest ;;
+    toggle)  cmd_toggle ;;
+    quick)   cmd_quick ;;
+    import)  shift; cmd_import "$@" ;;
+    remove)  [[ $# -eq 2 ]] || exit 2; cmd_remove "$2" ;;
+    *)
+        echo "Usage: wg-switch {status|list|ping|up <name>|down|fastest|toggle|quick|import <files...>|remove <name>}" >&2
+        exit 2
+        ;;
+esac

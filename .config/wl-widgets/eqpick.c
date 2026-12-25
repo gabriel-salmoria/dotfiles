@@ -46,6 +46,9 @@ typedef struct {
     EqView view;
     char presets[MAX_PRESETS][128];
     int npresets;
+    bool ask_save_preset;
+    char save_name[64];
+    size_t save_len;
     ProfMenuItem pmenu[MAX_PROFILES + MAX_SINKS];
     int npmenu;
     int drawer_hov;
@@ -213,6 +216,7 @@ static void do_undo(EqApp *s) {
 
 static void scan_presets(EqApp *s) {
     s->npresets = 0;
+    snprintf(s->presets[s->npresets++], 128, "+ Save current curve as preset");
     snprintf(s->presets[s->npresets++], 128, "Flat");
     DIR *d = opendir(s->presets_dir);
     if (!d) return;
@@ -420,9 +424,20 @@ static void draw_curve(WlCard *card, cairo_t *cr, EqApp *s) {
         wl_draw_text(card, cr, info, x + w - 10.0, y + 12.0, 10.5, false, t->muted, WL_ALIGN_RIGHT);
     }
 
-    /* Left-edge scale labels (+12 / 0 / -12) */
+    /* Left-edge scale labels (+12 / 0 / -12) & quiet hover hint for header buttons */
     wl_draw_text(card, cr, "+12", x + 8.0, y + 12.0, 9.5, false, t->muted, WL_ALIGN_LEFT);
     wl_draw_text(card, cr, "-12", x + 8.0, y + h - 11.0, 9.5, false, t->muted, WL_ALIGN_LEFT);
+
+    const char *hh = NULL;
+    if (s->hov_pre)         hh = "Click: auto-preamp · Scroll: adjust";
+    else if (s->hov_ab)     hh = "Loudness-matched A/B compare";
+    else if (s->hov_preset) hh = "Load or save presets";
+    else if (s->hov_undo)   hh = "Undo";
+    else if (s->hov_flat)   hh = "Reset all bands to 0 dB";
+    else if (s->hov_sw)     hh = (p && p->st.bypassed) ? "Enable EQ" : "Bypass EQ";
+    if (hh) {
+        wl_draw_text(card, cr, hh, x + 36.0, y + 12.0, 10.5, false, t->fg, WL_ALIGN_LEFT);
+    }
 
     cairo_restore(cr);
 
@@ -493,6 +508,23 @@ static void draw_drawer(WlCard *card, cairo_t *cr, EqApp *s) {
     double x = PAD_X, w = card->card_w - 2.0 * PAD_X;
     double y0 = PAD_TOP + HDR_H + 10.0;
     double h  = card->card_h - y0 - PAD_BOT;
+
+    if (s->view == VIEW_PRESETS && s->ask_save_preset) {
+        double sy = y0 + 8.0;
+        wl_draw_text(card, cr, "Preset name", x + 2.0, sy + 8.0, 12.0, true, t->fg_bright, WL_ALIGN_LEFT);
+        sy += 24.0;
+        wl_rounded_rect(cr, x + 0.5, sy + 0.5, w - 1.0, 34.0, t->inner_radius);
+        wl_set_color(cr, t->surface); cairo_fill_preserve(cr);
+        wl_set_color(cr, t->accent); cairo_set_line_width(cr, 1.0); cairo_stroke(cr);
+        wl_draw_icon(card, cr, "❯", x + 14.0, sy + 17.0, 12.0, true, t->accent);
+        double adv = 0.0;
+        if (s->save_len > 0) adv = wl_draw_text(card, cr, s->save_name, x + 26.0, sy + 17.0, 12.0, false, t->fg_bright, WL_ALIGN_LEFT);
+        else wl_draw_text(card, cr, "e.g. my-headphones", x + 26.0, sy + 17.0, 12.0, false, t->muted, WL_ALIGN_LEFT);
+        wl_set_color(cr, t->accent);
+        cairo_rectangle(cr, floor(x + 26.0 + adv + 1.5), floor(sy + 10.0), 1.5, 14.0);
+        cairo_fill(cr);
+        return;
+    }
 
     int count = (s->view == VIEW_PRESETS) ? s->npresets : s->npmenu;
     double total_h = count * (DRAWER_ROW + 2.0);
@@ -576,7 +608,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     wl_draw_switch(card, cr, s->sw_x, s->sw_y, p ? !p->st.bypassed : true, s->hov_sw);
 
     s->flat_x = s->sw_x - BTN_SZ - 8.0; s->flat_y = hy - BTN_SZ * 0.5;
-    wl_draw_icon_btn(card, cr, "󰑐", s->flat_x, s->flat_y, BTN_SZ, 13.0, s->hov_flat, false);
+    wl_draw_icon_btn(card, cr, "󰍴", s->flat_x, s->flat_y, BTN_SZ, 14.0, s->hov_flat, false);
 
     s->undo_x = s->flat_x - BTN_SZ - 2.0; s->undo_y = s->flat_y;
     wl_draw_icon_btn(card, cr, "󰕌", s->undo_x, s->undo_y, BTN_SZ, 13.0, s->hov_undo, false);
@@ -704,6 +736,13 @@ static void activate_drawer(WlCard *card, EqApp *s, int idx) {
         EqProfile *p = cur_prof(s);
         if (!p) return;
         if (idx == 0) {
+            s->ask_save_preset = true;
+            s->save_name[0] = '\0';
+            s->save_len = 0;
+            wl_card_redraw(card);
+            return;
+        }
+        if (idx == 1) {
             reset_flat(s);
         } else {
             char path[640];
@@ -833,6 +872,28 @@ static void cb_key(WlCard *card, xkb_keysym_t sym, const char *utf8, bool ctrl, 
     (void)utf8;
     EqApp *s = (EqApp *)ud;
     if (s->view != VIEW_MAIN) {
+        if (s->view == VIEW_PRESETS && s->ask_save_preset) {
+            if (sym == XKB_KEY_Escape) {
+                s->ask_save_preset = false; wl_card_redraw(card);
+            } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+                EqProfile *cp = cur_prof(s);
+                if (cp && s->save_len > 0) {
+                    ensure_dir(s->presets_dir);
+                    char path[640];
+                    snprintf(path, sizeof(path), "%s/%s.txt", s->presets_dir, s->save_name);
+                    save_apo_preset(path, &cp->st);
+                }
+                s->ask_save_preset = false; s->view = VIEW_MAIN; wl_card_redraw(card);
+            } else if (sym == XKB_KEY_BackSpace) {
+                if (s->save_len > 0) { s->save_name[--s->save_len] = '\0'; wl_card_redraw(card); }
+            } else if (!ctrl && utf8[0] && (unsigned char)utf8[0] >= 0x20 && (unsigned char)utf8[0] <= 0x7e &&
+                       utf8[0] != '/' && s->save_len + 1 < sizeof(s->save_name)) {
+                s->save_name[s->save_len++] = utf8[0];
+                s->save_name[s->save_len] = '\0';
+                wl_card_redraw(card);
+            }
+            return;
+        }
         int count = (s->view == VIEW_PRESETS) ? s->npresets : s->npmenu;
         if (sym == XKB_KEY_Escape || sym == XKB_KEY_q) {
             s->view = VIEW_MAIN;
@@ -856,30 +917,52 @@ static void cb_key(WlCard *card, xkb_keysym_t sym, const char *utf8, bool ctrl, 
             return;
         case XKB_KEY_Left:
         case XKB_KEY_h:
-            if (s->sel_band > 0) { s->sel_band--; wl_card_redraw(card); }
+            if (s->sel_band < 0) s->sel_band = 10;
+            else if (s->sel_band > 0) s->sel_band--;
+            wl_card_redraw(card);
             return;
         case XKB_KEY_Right:
         case XKB_KEY_l:
-            if (s->sel_band + 1 < NUM_BANDS) { s->sel_band++; wl_card_redraw(card); }
+            if (s->sel_band < 0) s->sel_band = 10;
+            else if (s->sel_band + 1 < NUM_BANDS) s->sel_band++;
+            wl_card_redraw(card);
             return;
         case XKB_KEY_Up:
         case XKB_KEY_k:
             if (p) {
+                if (s->sel_band < 0) s->sel_band = 10;
                 cancel_ab(s); push_undo(s);
-                p->st.bands[s->sel_band].gain = clampf(p->st.bands[s->sel_band].gain + step, GAIN_MIN, GAIN_MAX);
+                if (ctrl) p->st.bands[s->sel_band].q = clampf(p->st.bands[s->sel_band].q + 0.25f, Q_MIN, Q_MAX);
+                else p->st.bands[s->sel_band].gain = clampf(p->st.bands[s->sel_band].gain + step, GAIN_MIN, GAIN_MAX);
                 mark_band_dirty(s, s->sel_band); flush_pw(s, true); wl_card_redraw(card);
             }
             return;
         case XKB_KEY_Down:
         case XKB_KEY_j:
             if (p) {
+                if (s->sel_band < 0) s->sel_band = 10;
                 cancel_ab(s); push_undo(s);
-                p->st.bands[s->sel_band].gain = clampf(p->st.bands[s->sel_band].gain - step, GAIN_MIN, GAIN_MAX);
+                if (ctrl) p->st.bands[s->sel_band].q = clampf(p->st.bands[s->sel_band].q - 0.25f, Q_MIN, Q_MAX);
+                else p->st.bands[s->sel_band].gain = clampf(p->st.bands[s->sel_band].gain - step, GAIN_MIN, GAIN_MAX);
+                mark_band_dirty(s, s->sel_band); flush_pw(s, true); wl_card_redraw(card);
+            }
+            return;
+        case XKB_KEY_bracketleft:
+            if (p && s->sel_band >= 0) {
+                cancel_ab(s); push_undo(s);
+                p->st.bands[s->sel_band].freq = clampf(p->st.bands[s->sel_band].freq * 0.95f, FREQ_MIN, FREQ_MAX);
+                mark_band_dirty(s, s->sel_band); flush_pw(s, true); wl_card_redraw(card);
+            }
+            return;
+        case XKB_KEY_bracketright:
+            if (p && s->sel_band >= 0) {
+                cancel_ab(s); push_undo(s);
+                p->st.bands[s->sel_band].freq = clampf(p->st.bands[s->sel_band].freq * 1.05f, FREQ_MIN, FREQ_MAX);
                 mark_band_dirty(s, s->sel_band); flush_pw(s, true); wl_card_redraw(card);
             }
             return;
         case XKB_KEY_0:
-            if (p) {
+            if (p && s->sel_band >= 0) {
                 cancel_ab(s); push_undo(s);
                 p->st.bands[s->sel_band].gain = 0.0f;
                 mark_band_dirty(s, s->sel_band); flush_pw(s, true); wl_card_redraw(card);
@@ -960,7 +1043,7 @@ int main(int argc, char **argv) {
 
     EqApp s;
     memset(&s, 0, sizeof(s));
-    s.sel_band = 10;
+    s.sel_band = -1;
     s.hov_band = -1;
     s.drawer_hov = -1;
     s.drawer_kb = -1;

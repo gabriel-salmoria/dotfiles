@@ -1,21 +1,21 @@
-# Automatic HDMI / DisplayPort / laptop output profiles.
-# Note: if you plug into a 60 Hz TV/projector on HDMI-A-1, replace "HDMI-A-1"
-# in hdmi_external with your desk monitor's Make/Model from `wlr-randr`, and
-# add a fallback `output HDMI-A-1 enable position 0,0 scale 1` profile below it.
+# Bulletproof external display hotplug profiles (kanshi).
+# Every external profile uses `mode preferred` (never hardcoded Hz) and keeps `eDP-1` enabled
+# so plugging into ANY 60 Hz TV, classroom projector, or 120 Hz/1440p monitor works instantly.
+# Use Super+Shift+M (or System -> Displays) to switch to External Only / Mirror / Laptop Only.
 
 profile hdmi_external {
-    output eDP-1 disable
-    output HDMI-A-1 enable mode 1920x1080@120.00 position 0,0 scale 1
+    output eDP-1 enable mode preferred position 0,0 scale 1.25
+    output HDMI-A-1 enable mode preferred position 1536,0 scale 1
 }
 
 profile dp1_external {
-    output eDP-1 disable
-    output DP-1 enable mode 1920x1080 position 0,0 scale 1
+    output eDP-1 enable mode preferred position 0,0 scale 1.25
+    output DP-1 enable mode preferred position 1536,0 scale 1
 }
 
 profile dp2_external {
-    output eDP-1 disable
-    output DP-2 enable mode 1920x1080 position 0,0 scale 1
+    output eDP-1 enable mode preferred position 0,0 scale 1.25
+    output DP-2 enable mode preferred position 1536,0 scale 1
 }
 
 profile laptop_only {

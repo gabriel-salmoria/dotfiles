@@ -22,6 +22,26 @@ apply_epp() {
         [ -w "$f" ] || continue
         printf '%s\n' "$target" > "$f" 2>/dev/null || true
     done
+
+    # Pair PCIe ASPM + subtle AMD eDP panel ABM with Saver vs Balanced/Performance
+    case "$target" in
+        power|balance_power)
+            aspm="powersupersave"
+            abm="1"
+            ;;
+        *)
+            aspm="default"
+            abm="0"
+            ;;
+    esac
+    if [ -w /sys/module/pcie_aspm/parameters/policy ]; then
+        printf '%s\n' "$aspm" > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+    fi
+    for p in /sys/class/drm/card*-eDP-1/amdgpu/panel_power_savings; do
+        [ -w "$p" ] || continue
+        printf '%s\n' "$abm" > "$p" 2>/dev/null || true
+    done
+
     signal_waybar
 }
 
@@ -63,13 +83,13 @@ cmd_status() {
                 label="Performance"
                 ;;
             power|balance_power)
-                icon="󰾆"
-                cls="saver"
+                icon=""
+                cls="empty"
                 label="Saver"
                 ;;
             *)
-                icon="󰾅"
-                cls="balanced"
+                icon=""
+                cls="empty"
                 label="Balanced"
                 ;;
         esac

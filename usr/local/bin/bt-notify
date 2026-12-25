@@ -1,0 +1,94 @@
+#!/bin/sh
+# Zero-overhead event-driven Bluetooth connect/disconnect notifier (0 MB idle).
+# Triggered by /etc/udev/rules.d/99-bluetooth-notify.rules on BT link add/remove,
+# or seeded at session start via `bt-notify --init`.
+
+set -u
+
+# Find active desktop user session (/run/user/<uid>/bus)
+uid=""
+user=""
+for bus in /run/user/*/bus; do
+    [ -S "$bus" ] || continue
+    d="${bus%/bus}"
+    u="${d##*/}"
+    case "$u" in
+        [0-9]*)
+            uid="$u"
+            user=$(id -nu "$uid" 2>/dev/null || true)
+            [ -n "$user" ] && break
+            ;;
+    esac
+done
+[ -n "$uid" ] || exit 0
+
+rt="/run/user/$uid"
+state="$rt/bt-connected.state"
+lock="$rt/bt-notify.lock"
+
+exec 9>"$lock" || exit 0
+flock -n 9 || exit 0
+
+if [ "${1:-}" != "--init" ]; then
+    sleep 0.45
+fi
+
+tmp=$(mktemp "$rt/bt-connected.XXXXXX") || exit 0
+trap 'rm -f "$tmp"' EXIT
+
+# Query currently connected devices: "MAC\tAlias\tIcon"
+bluetoothctl devices Connected 2>/dev/null | while IFS=' ' read -r _ mac name; do
+    [ -n "$mac" ] || continue
+    icon=$(bluetoothctl info "$mac" 2>/dev/null | awk -F': ' '/^\tIcon:/{print $2; exit}')
+    case "$icon" in
+        audio-headphones|audio-headset) icon="audio-headphones" ;;
+        input-gaming)                   icon="input-gaming" ;;
+        input-keyboard)                 icon="input-keyboard" ;;
+        input-mouse)                    icon="input-mouse" ;;
+        *)                              icon="bluetooth-active" ;;
+    esac
+    printf '%s\t%s\t%s\n' "$mac" "$name" "$icon" >> "$tmp"
+done
+
+send_note() {
+    mac="$1"; title="$2"; body="$3"; ico="$4"
+    if [ "$(id -u)" -eq 0 ]; then
+        runuser -u "$user" -- env \
+            XDG_RUNTIME_DIR="$rt" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" \
+            notify-send -a Bluetooth \
+            -h "string:x-canonical-private-synchronous:bt-$mac" \
+            -i "$ico" -t 2800 "$title" "$body" >/dev/null 2>&1 || true
+    else
+        notify-send -a Bluetooth \
+            -h "string:x-canonical-private-synchronous:bt-$mac" \
+            -i "$ico" -t 2800 "$title" "$body" >/dev/null 2>&1 || true
+    fi
+}
+
+if [ "${1:-}" = "--init" ]; then
+    mv "$tmp" "$state"
+    chmod 644 "$state" 2>/dev/null || true
+    exit 0
+fi
+
+[ -f "$state" ] || : > "$state"
+
+# Notify newly connected
+while IFS=$(printf '\t') read -r mac name icon; do
+    [ -n "$mac" ] || continue
+    if ! grep -q "^${mac}	" "$state" 2>/dev/null; then
+        send_note "$mac" "$name" "Connected" "$icon"
+    fi
+done < "$tmp"
+
+# Notify newly disconnected
+while IFS=$(printf '\t') read -r mac name icon; do
+    [ -n "$mac" ] || continue
+    if ! grep -q "^${mac}	" "$tmp" 2>/dev/null; then
+        send_note "$mac" "$name" "Disconnected" "bluetooth-disabled"
+    fi
+done < "$state"
+
+mv "$tmp" "$state"
+chmod 644 "$state" 2>/dev/null || true

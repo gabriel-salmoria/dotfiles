@@ -1,0 +1,2 @@
+# Zero-overhead stateful battery alerts on ACPI power_supply change (0 MB idle)
+ACTION=="change", SUBSYSTEM=="power_supply", KERNEL=="BAT*|ACAD", RUN+="/usr/bin/systemd-run --no-block --collect /usr/local/bin/battery-notify"

@@ -32,9 +32,11 @@ window#waybar {
 #workspaces,
 #clock,
 #tray,
+#custom-status,
 #backlight,
 #wireplumber,
 #network,
+#custom-vpn,
 #bluetooth,
 #battery-power,
 #custom-power {
@@ -72,8 +74,17 @@ window#waybar {
 
 #wireplumber.muted,
 #network.disconnected,
+#custom-vpn.disconnected,
 #bluetooth.off {
   color: @muted;
+}
+
+#custom-vpn.disconnected {
+  padding: 2px 9px;
+}
+
+#custom-vpn.connected {
+  color: @fg;
 }
 
 #battery-power #battery,
@@ -87,6 +98,10 @@ window#waybar {
 
 #battery-power #custom-power-profile {
   padding-left: 6px;
+}
+
+#battery-power #custom-power-profile.empty {
+  padding-left: 0;
 }
 
 #custom-power-profile.saver {
@@ -114,12 +129,27 @@ window#waybar {
   padding: 2px 9px;
 }
 
+#custom-status.dnd,
+#custom-status.inhibit,
+#custom-status.layout {
+  color: @fg-dim;
+}
+
+#custom-status.recording {
+  color: @crit;
+  border-color: @crit;
+}
+
 #clock:hover,
+#custom-status:hover,
+*:hover > #custom-status,
 #backlight:hover,
 #custom-power:hover,
 *:hover > #custom-power,
 #wireplumber:hover,
 #network:hover,
+#custom-vpn:hover,
+*:hover > #custom-vpn,
 #bluetooth:hover,
 #battery-power:hover {
   color: @fg-bright;

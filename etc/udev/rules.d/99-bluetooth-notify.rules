@@ -1,0 +1,2 @@
+# Zero-overhead Bluetooth connect/disconnect notifications (0 MB idle)
+SUBSYSTEM=="bluetooth", ENV{DEVTYPE}=="link", ACTION=="add|remove", RUN+="/usr/bin/systemd-run --no-block --collect /usr/local/bin/bt-notify"

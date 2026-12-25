@@ -1,0 +1,3 @@
+# Enable kernel PCI runtime power management (D3 sleep at idle, 0 MB RAM).
+# Exempt MediaTek (0x14c3, mt7921e) — manages its own Wi-Fi PM and can time out (-110) on PCI D3 resume.
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}!="0x14c3", TEST=="power/control", ATTR{power/control}="auto"

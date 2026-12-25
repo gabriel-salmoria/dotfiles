@@ -65,6 +65,7 @@ typedef enum {
     WL_ANCHOR_TOP_CENTER,
     WL_ANCHOR_TOP_RIGHT,
     WL_ANCHOR_TOP_CURSOR, /* centers horizontally under the Waybar click X, clamped to screen */
+    WL_ANCHOR_BOTTOM_CENTER, /* stateless OSD pill near bottom center */
 } WlAnchorMode;
 
 typedef enum {
@@ -127,6 +128,10 @@ struct WlCard {
     bool has_cursor_anchor;
     double cursor_anchor_x;
     bool bar_passthrough_applied;
+    bool passive_osd;        /* click-through, no keyboard grab, separate wl-osd.pid lock */
+    bool fullscreen_overlay; /* full-monitor interactive overlay (e.g. shotpick); keeps bar clickable */
+    bool no_outside_dismiss; /* keep open on outside clicks (e.g. shotdraw editor) */
+    bool use_crosshair;      /* use crosshair as default cursor when not hovering buttons */
 
     double card_w;
     double card_h;
@@ -156,6 +161,7 @@ struct WlCard {
     struct wl_cursor_theme *cursor_theme;
     struct wl_cursor *cursor_default;
     struct wl_cursor *cursor_pointer;
+    struct wl_cursor *cursor_crosshair;
     bool cursor_is_pointer;
     uint32_t pointer_enter_serial;
 
@@ -227,6 +233,9 @@ static inline void wl_card_compute_pos(WlCard *card) {
     } else if (card->anchor == WL_ANCHOR_TOP_RIGHT || card->anchor == WL_ANCHOR_TOP_CURSOR) {
         card->card_x = floor((double)card->logical_w - card->card_w - margin);
         card->card_y = floor(card->top_offset);
+    } else if (card->anchor == WL_ANCHOR_BOTTOM_CENTER) {
+        card->card_x = floor(((double)card->logical_w - card->card_w) * 0.5);
+        card->card_y = floor((double)card->logical_h - card->card_h - 56.0);
     } else {
         card->card_x = floor(((double)card->logical_w - card->card_w) * 0.5);
         card->card_y = floor(((double)card->logical_h - card->card_h) * 0.5);
@@ -248,10 +257,18 @@ static inline double wl_card_radius(const WlCard *card) {
 
 static inline void wl_card_apply_bar_passthrough(WlCard *card) {
     if (!card->compositor || !card->surface || card->logical_w <= 0 || card->logical_h <= 0) return;
-    int bar_h = (int)WL_BAR_HEIGHT;
-    if (card->logical_h <= bar_h) return;
+    if (card->fullscreen_overlay) {
+        wl_surface_set_input_region(card->surface, NULL); /* full screen incl. Waybar */
+        card->bar_passthrough_applied = true;
+        return;
+    }
     struct wl_region *reg = wl_compositor_create_region(card->compositor);
-    wl_region_add(reg, 0, bar_h, card->logical_w, card->logical_h - bar_h);
+    if (!card->passive_osd) {
+        int bar_h = (int)WL_BAR_HEIGHT;
+        if (card->logical_h > bar_h) {
+            wl_region_add(reg, 0, bar_h, card->logical_w, card->logical_h - bar_h);
+        }
+    }
     wl_surface_set_input_region(card->surface, reg);
     wl_region_destroy(reg);
     card->bar_passthrough_applied = true;
@@ -610,7 +627,8 @@ static inline bool wl_pid_matches_app(long pid, const char *app_name) {
 static inline bool wl_card_try_toggle(WlCard *card) {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
     if (!runtime || !runtime[0]) runtime = "/tmp";
-    snprintf(card->pid_file, sizeof(card->pid_file), "%s/wl-popover.pid", runtime);
+    snprintf(card->pid_file, sizeof(card->pid_file), "%s/%s",
+             runtime, card->passive_osd ? "wl-osd.pid" : "wl-popover.pid");
     const char *my_mode = (card->mode_tag && card->mode_tag[0]) ? card->mode_tag : "default";
 
     FILE *f = fopen(card->pid_file, "r");
@@ -620,7 +638,8 @@ static inline bool wl_card_try_toggle(WlCard *card) {
         int n = fscanf(f, "%ld %63s %63s", &pid, prev_app, prev_mode);
         fclose(f);
         if (n >= 2 && pid > 1 && pid != (long)getpid() && wl_pid_matches_app(pid, prev_app)) {
-            bool same = (strcmp(prev_app, card->app_name) == 0 &&
+            bool same = (!card->passive_osd &&
+                         strcmp(prev_app, card->app_name) == 0 &&
                          strcmp(prev_mode[0] ? prev_mode : "default", my_mode) == 0);
             if (kill((pid_t)pid, SIGTERM) == 0) {
                 if (same) {
@@ -711,7 +730,9 @@ static inline WlShmBuf *wl_shm_acquire(WlCard *card, int pw, int ph) {
 
 static inline void wl_card_set_cursor(WlCard *card, bool hand) {
     if (!card->pointer || !card->cursor_surface) return;
-    struct wl_cursor *cur = (hand && card->cursor_pointer) ? card->cursor_pointer : card->cursor_default;
+    struct wl_cursor *def = (card->use_crosshair && card->cursor_crosshair)
+                          ? card->cursor_crosshair : card->cursor_default;
+    struct wl_cursor *cur = (hand && card->cursor_pointer) ? card->cursor_pointer : def;
     if (!cur || cur->image_count == 0) return;
     struct wl_cursor_image *img = cur->images[0];
     struct wl_buffer *cbuf = wl_cursor_image_get_buffer(img);
@@ -779,6 +800,83 @@ static inline bool wl_json_get_str(const char *json, const char *key, char *out,
     return i > 0;
 }
 
+static inline bool wl_px_is_bg(const unsigned char *rgb, int br, int bg, int bb) {
+    return abs((int)rgb[0] - br) <= 7 && abs((int)rgb[1] - bg) <= 7 && abs((int)rgb[2] - bb) <= 7;
+}
+
+static inline void wl_snap_anchor_to_bar_pill(WlCard *card, double mx, double my, double mw, double lx) {
+    if (mw < 64.0) mw = 1536.0;
+    double sx_loc = floor(lx - 180.0);
+    if (sx_loc < 0.0) sx_loc = 0.0;
+    double ex_loc = ceil(lx + 180.0);
+    if (ex_loc > mw) ex_loc = mw;
+    double sw = ex_loc - sx_loc;
+    if (sw < 24.0) return;
+
+    char cmd[192];
+    snprintf(cmd, sizeof(cmd), "grim -g \"%d,%d %dx1\" -t ppm - 2>/dev/null",
+             (int)llround(mx + sx_loc), (int)llround(my + 7.0), (int)llround(sw));
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return;
+
+    unsigned char buf[16384];
+    size_t n = 0;
+    while (n < sizeof(buf)) {
+        size_t r = fread(buf + n, 1, sizeof(buf) - n, fp);
+        if (r == 0) break;
+        n += r;
+    }
+    pclose(fp);
+    if (n < 16 || buf[0] != 'P' || buf[1] != '6') return;
+
+    /* Parse P6 header: magic, width, height, maxval */
+    size_t pos = 2;
+    int hdr[3] = {0, 0, 0};
+    for (int t = 0; t < 3; t++) {
+        while (pos < n && (buf[pos] == ' ' || buf[pos] == '\n' || buf[pos] == '\r' || buf[pos] == '\t' || buf[pos] == '#')) {
+            if (buf[pos] == '#') { while (pos < n && buf[pos] != '\n') pos++; }
+            else pos++;
+        }
+        int v = 0;
+        while (pos < n && isdigit(buf[pos])) { v = v * 10 + (buf[pos] - '0'); pos++; }
+        hdr[t] = v;
+    }
+    if (pos >= n) return;
+    pos++; /* single whitespace byte after maxval */
+    int pw = hdr[0], ph = hdr[1];
+    if (pw < 16 || ph != 1 || pos + (size_t)pw * 3 > n) return;
+
+    const unsigned char *px = buf + pos;
+    int br = (int)llround(card->theme.bg.r * 255.0);
+    int bg = (int)llround(card->theme.bg.g * 255.0);
+    int bb = (int)llround(card->theme.bg.b * 255.0);
+
+    double scale = (double)pw / sw;
+    int ci = (int)llround((lx - sx_loc) * scale);
+    if (ci < 0) ci = 0;
+    if (ci >= pw) ci = pw - 1;
+
+    /* If cursor clicked right on the 1px pill border, nudge inward by up to 8 phys px */
+    if (!wl_px_is_bg(px + ci * 3, br, bg, bb)) {
+        int found = -1;
+        for (int d = 1; d <= 8; d++) {
+            if (ci - d >= 0 && wl_px_is_bg(px + (ci - d) * 3, br, bg, bb)) { found = ci - d; break; }
+            if (ci + d < pw && wl_px_is_bg(px + (ci + d) * 3, br, bg, bb)) { found = ci + d; break; }
+        }
+        if (found < 0) return;
+        ci = found;
+    }
+
+    int l = ci, r = ci;
+    while (l > 0 && wl_px_is_bg(px + (l - 1) * 3, br, bg, bb)) l--;
+    while (r + 1 < pw && wl_px_is_bg(px + (r + 1) * 3, br, bg, bb)) r++;
+
+    double span_log = (double)(r - l + 1) / scale;
+    if (span_log >= 14.0 && span_log <= 260.0) {
+        card->cursor_anchor_x = sx_loc + ((double)(l + r) * 0.5) / scale;
+    }
+}
+
 static inline void wl_card_query_mango_cursor(WlCard *card) {
     char sock_path[PATH_MAX] = {0};
     const char *env_sock = getenv("MANGO_INSTANCE_SIGNATURE");
@@ -807,13 +905,14 @@ static inline void wl_card_query_mango_cursor(WlCard *card) {
 
     /* Subtract monitor origin for multi-monitor layouts */
     char mon[64] = {0};
-    double mx = 0.0, my = 0.0;
+    double mx = 0.0, my = 0.0, mw = 1536.0;
     if (wl_json_get_str(reply, "monitor", mon, sizeof(mon))) {
         char mcmd[96], mrep[2048];
         snprintf(mcmd, sizeof(mcmd), "get monitor %s\n", mon);
         if (wl_mango_ipc_cmd(sock_path, mcmd, mrep, sizeof(mrep))) {
             wl_json_get_num(mrep, "x", &mx);
             wl_json_get_num(mrep, "y", &my);
+            wl_json_get_num(mrep, "width", &mw);
         }
     }
 
@@ -822,6 +921,7 @@ static inline void wl_card_query_mango_cursor(WlCard *card) {
     if (ly <= WL_BAR_HEIGHT + 14.0) {
         card->cursor_anchor_x = lx;
         card->has_cursor_anchor = true;
+        wl_snap_anchor_to_bar_pill(card, mx, my, mw, lx);
     }
 }
 
@@ -855,24 +955,28 @@ static inline void wl_card_render_frame(WlCard *card) {
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
-    /* Card surface & crisp half-pixel hairline border */
-    double rad = wl_card_radius(card);
-    wl_rounded_rect(cr, card->card_x, card->card_y, card->card_w, card->card_h, rad);
-    wl_set_color(cr, card->theme.bg);
-    cairo_fill(cr);
+    /* Card surface & crisp half-pixel hairline border (skipped for fullscreen overlays) */
+    if (card->fullscreen_overlay) {
+        if (card->cb.on_draw) card->cb.on_draw(card, cr, card->ud);
+    } else {
+        double rad = wl_card_radius(card);
+        wl_rounded_rect(cr, card->card_x, card->card_y, card->card_w, card->card_h, rad);
+        wl_set_color(cr, card->theme.bg);
+        cairo_fill(cr);
 
-    wl_rounded_rect(cr, card->card_x + 0.5, card->card_y + 0.5,
-                    card->card_w - 1.0, card->card_h - 1.0, rad > 0.5 ? rad - 0.5 : rad);
-    wl_set_color(cr, card->theme.border);
-    cairo_set_line_width(cr, card->theme.border_width);
-    cairo_stroke(cr);
+        wl_rounded_rect(cr, card->card_x + 0.5, card->card_y + 0.5,
+                        card->card_w - 1.0, card->card_h - 1.0, rad > 0.5 ? rad - 0.5 : rad);
+        wl_set_color(cr, card->theme.border);
+        cairo_set_line_width(cr, card->theme.border_width);
+        cairo_stroke(cr);
 
-    /* Card interior in card-local coordinates */
-    if (card->cb.on_draw) {
-        cairo_save(cr);
-        cairo_translate(cr, card->card_x, card->card_y);
-        card->cb.on_draw(card, cr, card->ud);
-        cairo_restore(cr);
+        /* Card interior in card-local coordinates */
+        if (card->cb.on_draw) {
+            cairo_save(cr);
+            cairo_translate(cr, card->card_x, card->card_y);
+            card->cb.on_draw(card, cr, card->ud);
+            cairo_restore(cr);
+        }
     }
 
     cairo_destroy(cr);
@@ -942,7 +1046,9 @@ static void wl_card_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t seria
 
     bool hand = false;
     if (c->cb.on_motion) {
-        hand = c->cb.on_motion(c, c->pointer_x - c->card_x, c->pointer_y - c->card_y, c->ud);
+        double lx = c->fullscreen_overlay ? c->pointer_x : (c->pointer_x - c->card_x);
+        double ly = c->fullscreen_overlay ? c->pointer_y : (c->pointer_y - c->card_y);
+        hand = c->cb.on_motion(c, lx, ly, c->ud);
     }
     wl_card_set_cursor(c, hand);
 }
@@ -960,7 +1066,9 @@ static void wl_card_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t t, w
     c->pointer_y = wl_fixed_to_double(sy);
     bool hand = false;
     if (c->cb.on_motion) {
-        hand = c->cb.on_motion(c, c->pointer_x - c->card_x, c->pointer_y - c->card_y, c->ud);
+        double lx = c->fullscreen_overlay ? c->pointer_x : (c->pointer_x - c->card_x);
+        double ly = c->fullscreen_overlay ? c->pointer_y : (c->pointer_y - c->card_y);
+        hand = c->cb.on_motion(c, lx, ly, c->ud);
     }
     if (hand != c->cursor_is_pointer) wl_card_set_cursor(c, hand);
 }
@@ -969,8 +1077,8 @@ static void wl_card_ptr_button(void *data, struct wl_pointer *ptr, uint32_t seri
                                uint32_t t, uint32_t btn, uint32_t state) {
     (void)ptr; (void)serial; (void)t;
     WlCard *c = (WlCard *)data;
-    double cx = c->pointer_x - c->card_x;
-    double cy = c->pointer_y - c->card_y;
+    double cx = c->fullscreen_overlay ? c->pointer_x : (c->pointer_x - c->card_x);
+    double cy = c->fullscreen_overlay ? c->pointer_y : (c->pointer_y - c->card_y);
 
     if (state == WL_POINTER_BUTTON_STATE_RELEASED) {
         c->pointer_down = false;
@@ -979,7 +1087,7 @@ static void wl_card_ptr_button(void *data, struct wl_pointer *ptr, uint32_t seri
     }
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
 
-    if (cx < 0.0 || cx > c->card_w || cy < 0.0 || cy > c->card_h) {
+    if (!c->fullscreen_overlay && !c->no_outside_dismiss && (cx < 0.0 || cx > c->card_w || cy < 0.0 || cy > c->card_h)) {
         wl_card_running = 0;
         return;
     }
@@ -1131,6 +1239,8 @@ static inline int wl_card_run(WlCard *c) {
         return 0;
     }
 
+    wl_theme_load(&c->theme);
+
     if (c->anchor == WL_ANCHOR_TOP_CURSOR && !c->has_cursor_anchor) {
         wl_card_query_mango_cursor(c);
     }
@@ -1140,8 +1250,6 @@ static inline int wl_card_run(WlCard *c) {
     sa.sa_handler = wl_card_handle_sig;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
-
-    wl_theme_load(&c->theme);
 
     c->display = wl_display_connect(NULL);
     if (!c->display) {
@@ -1176,7 +1284,9 @@ static inline int wl_card_run(WlCard *c) {
         ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
     zwlr_layer_surface_v1_set_exclusive_zone(c->layer_surface, -1);
     zwlr_layer_surface_v1_set_keyboard_interactivity(
-        c->layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        c->layer_surface,
+        c->passive_osd ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE
+                       : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     zwlr_layer_surface_v1_add_listener(c->layer_surface, &wl_card_layer_listener, c);
     wl_surface_commit(c->surface);
     wl_display_flush(c->display);
@@ -1199,6 +1309,8 @@ static inline int wl_card_run(WlCard *c) {
         if (!c->cursor_default) c->cursor_default = wl_cursor_theme_get_cursor(c->cursor_theme, "default");
         c->cursor_pointer = wl_cursor_theme_get_cursor(c->cursor_theme, "pointer");
         if (!c->cursor_pointer) c->cursor_pointer = wl_cursor_theme_get_cursor(c->cursor_theme, "hand2");
+        c->cursor_crosshair = wl_cursor_theme_get_cursor(c->cursor_theme, "crosshair");
+        if (!c->cursor_crosshair) c->cursor_crosshair = wl_cursor_theme_get_cursor(c->cursor_theme, "cross");
     }
     c->cursor_surface = wl_compositor_create_surface(c->compositor);
 
@@ -1232,7 +1344,16 @@ static inline int wl_card_run(WlCard *c) {
         int ret = poll(&pfd, 1, timeout);
         if (ret < 0) {
             wl_display_cancel_read(c->display);
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (c->cb.on_tick && wl_card_running) {
+                    c->cb.on_tick(c, c->ud);
+                    if (c->needs_redraw && c->configured && wl_card_running) {
+                        wl_card_render_frame(c);
+                        wl_display_flush(c->display);
+                    }
+                }
+                continue;
+            }
             break;
         }
         if (ret > 0 && (pfd.revents & POLLIN)) {

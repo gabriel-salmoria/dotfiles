@@ -1,0 +1,34 @@
+#!/bin/sh
+parts=""
+tips=""
+cls=""
+
+# 1. Screen recording (wf-recorder)
+if pgrep -x wf-recorder >/dev/null 2>&1; then
+    parts="${parts:+$parts  }󰻃"
+    tips="${tips:+${tips}\\n}Recording screen (click to stop)"
+    cls="recording"
+fi
+
+# 2. Do Not Disturb (mako)
+if makoctl mode 2>/dev/null | grep -qx 'do-not-disturb'; then
+    parts="${parts:+$parts  }󰂛"
+    tips="${tips:+${tips}\\n}Do Not Disturb (click to disable)"
+    [ -z "$cls" ] && cls="dnd"
+fi
+
+# 3. Non-default keyboard layout (show only when switched away from BR)
+layout=$(mmsg get keyboardlayout 2>/dev/null)
+case "$layout" in
+    *"English (US)"*)
+        parts="${parts:+$parts  }US"
+        tips="${tips:+${tips}\\n}Keyboard: English (US)"
+        [ -z "$cls" ] && cls="layout"
+        ;;
+esac
+
+if [ -z "$parts" ]; then
+    printf '{"text":"","tooltip":"","class":"empty"}\n'
+else
+    printf '{"text":"%s","tooltip":"%s","class":"%s"}\n' "$parts" "$tips" "$cls"
+fi

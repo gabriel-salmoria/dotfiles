@@ -40,8 +40,14 @@ LOGIN_PKGS=(
 OS_PLUMBING_PKGS=(
   pipewire-pulse   # Pulls pipewire + wireplumber; PulseAudio compatibility
   pipewire-alsa    # Routes ALSA apps into PipeWire
-  iwd              # Minimal Wi-Fi daemon (~3.6 MB RSS, pairs with impala)
+  iwd              # Minimal Wi-Fi daemon (~3.6 MB RSS, used by wifipick)
+  wireguard-tools  # Zero-overhead kernel WireGuard CLI (used by wg-switch & vpnpick)
+  systemd-resolvconf # Bridges wg-quick DNS = 10.2.0.1 into systemd-resolved (0 DNS leaks)
   bluez            # Bluetooth daemon (bluetoothd)
+  polkit           # Privilege authorization daemon (paired with our ~3 MB polkit-wl agent)
+  earlyoom         # ~0.4 MB per-PID OOM guard (prevents freezes before thrashing)
+  nftables         # Zero-overhead kernel stateful firewall (0 MB userspace)
+  pacman-contrib   # paccache.timer weekly pacman cache pruning
   udisks2          # On-demand USB drive mounting in Dolphin
   libnotify        # notify-send CLI for screenshot/toggle toasts
   xdg-user-dirs    # Creates ~/Pictures, ~/Downloads, etc.
@@ -56,6 +62,7 @@ WM_CORE_PKGS=(
   mako                    # Tiny Wayland notification daemon
   swaybg                  # Static wallpaper renderer
   kanshi                  # Automatic HDMI / DP monitor hotplug profiles
+  wlr-randr               # Instant display layout switching (used by syspick --displays)
   wdisplays               # 136 KB on-demand GUI monitor arranger
   swaylock                # Screen locker
   swayidle                # 4-stage idle timer (dim -> lock -> DPMS -> suspend)
@@ -63,15 +70,21 @@ WM_CORE_PKGS=(
   brightnessctl           # Laptop backlight control
   playerctl               # Media play/pause/next/prev keys
   grim                    # Wayland screenshot capture
-  slurp                   # Interactive region selector for grim
+  slurp                   # Interactive region selector
+  wf-recorder             # On-demand Wayland screen recorder (Super+Shift+P)
   wl-clipboard            # wl-copy / wl-paste
-  cliphist                # Searchable clipboard history (Super+V)
-  satty                   # On-demand screenshot annotation editor
-  xdg-desktop-portal-wlr  # Screen sharing & capture portal for wlroots
+  wl-clip-persist         # Preserves clipboard contents when source app closes
+  cliphist                # Searchable clipboard history (used by clippick)
+  imv                     # Fast native Wayland image viewer (0 MB idle)
+  mpv                     # Hardware-accelerated VA-API video player (0 MB idle)
+  zathura                 # Minimal keyboard-driven PDF viewer (0 MB idle)
+  zathura-pdf-mupdf       # MuPDF backend for Zathura
+  7zip                    # Archive extraction (.7z, .zip, .tar, .iso)
+  unzip                   # Fast .zip extraction
+  unrar                   # .rar extraction for Dolphin/Ark/CLI
+  xdg-desktop-portal-wlr  # Screen sharing & capture portal (uses syspick --portal-picker)
   xdg-desktop-portal-gtk  # File picker & dark-mode settings portal
-  impala                  # On-demand Wi-Fi TUI in floating foot (0 MB closed)
-  bluetui                 # On-demand Bluetooth TUI in floating foot (0 MB closed)
-  lxqt-policykit          # Lightweight 92 KB GUI root auth agent
+  wayland-protocols       # Protocol XMLs for building native wl-widgets
   fd                      # Fast file finder (Super+Shift+E + Neovim telescope)
 )
 
@@ -95,9 +108,7 @@ MANDATORY_PKGS=(
   "${WM_CORE_PKGS[@]}"
   "${THEME_CORE_PKGS[@]}"
 )
-CORE_AUR_PKGS=(
-  pipemixer               # Native PipeWire C/ncurses audio mixer TUI (0 MB closed)
-)
+CORE_AUR_PKGS=()
 
 # =============================================================================
 # PART 2: USER APPLICATIONS (ON TOP OF THE OS)
@@ -155,7 +166,6 @@ GAMING_AUR_PKGS=(
 
 # 2D. Optional Visual Polish (strictly optional AUR additions)
 POLISH_AUR_PKGS=(
-  waypaper             # Visual wallpaper picker GUI for swaybg
   bibata-cursor-theme  # Bibata-Modern-Ice cursor
   qt6ct-kde            # Patched qt6ct if Dolphin ignores kdeglobals colors
 )
@@ -168,16 +178,18 @@ MANDATORY_CFGS=(
   waybar
   wl-widgets
   pipewire
-  pipemixer
+  wireplumber
   foot
   kanshi
   fuzzel
   mako
   swayidle
   swaylock
-  waypaper
-  satty
+  imv
+  mpv
+  zathura
   xdg-desktop-portal
+  xdg-desktop-portal-wlr
   helium-browser-flags.conf
   mimeapps.list
   xdg-terminals.list
@@ -482,6 +494,51 @@ configure_power_profile() {
   echo "  [ok]   Configured zero-daemon AMD P-State EPP auto-switch (AC/battery udev + tmpfiles.d)."
 }
 
+configure_bluetooth_notify() {
+  local bin="$REPO_DIR/usr/local/bin/bt-notify"
+  local rule="$REPO_DIR/etc/udev/rules.d/99-bluetooth-notify.rules"
+  [[ -f "$bin" && -f "$rule" ]] || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /usr/local/bin/bt-notify and /etc/udev/rules.d/99-bluetooth-notify.rules && udevadm control --reload"
+    return
+  fi
+  sudo install -Dm755 "$bin" /usr/local/bin/bt-notify
+  sudo install -Dm644 "$rule" /etc/udev/rules.d/99-bluetooth-notify.rules
+  sudo udevadm control --reload
+  echo "  [ok]   Configured zero-overhead udev Bluetooth connect/disconnect notifications."
+}
+
+configure_battery_notify() {
+  local bin="$REPO_DIR/usr/local/bin/battery-notify"
+  local rule="$REPO_DIR/etc/udev/rules.d/99-battery-notify.rules"
+  [[ -f "$bin" && -f "$rule" ]] || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /usr/local/bin/battery-notify and /etc/udev/rules.d/99-battery-notify.rules && udevadm control --reload"
+    return
+  fi
+  sudo install -Dm755 "$bin" /usr/local/bin/battery-notify
+  sudo install -Dm644 "$rule" /etc/udev/rules.d/99-battery-notify.rules
+  sudo udevadm control --reload
+  echo "  [ok]   Configured zero-overhead stateful battery alerts (100% / 10% / 3%)."
+}
+
+configure_power_memory_tuning() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install PCI runtime PM udev rule, sysctl laptop/zram tuning, zram-generator, journald & coredump caps"
+    return
+  fi
+  sudo install -Dm644 "$REPO_DIR/etc/udev/rules.d/80-pci-runtime-pm.rules" /etc/udev/rules.d/80-pci-runtime-pm.rules
+  sudo install -Dm644 "$REPO_DIR/etc/sysctl.d/99-laptop-tuning.conf" /etc/sysctl.d/99-laptop-tuning.conf
+  sudo install -Dm644 "$REPO_DIR/etc/systemd/zram-generator.conf" /etc/systemd/zram-generator.conf
+  sudo install -Dm644 "$REPO_DIR/etc/systemd/journald.conf.d/10-size.conf" /etc/systemd/journald.conf.d/10-size.conf
+  sudo install -Dm644 "$REPO_DIR/etc/systemd/coredump.conf.d/10-disable.conf" /etc/systemd/coredump.conf.d/10-disable.conf
+  sudo udevadm control --reload
+  sudo udevadm trigger --subsystem-match=pci --action=add
+  sudo sysctl --system >/dev/null
+  sudo systemctl restart systemd-journald.service || true
+  echo "  [ok]   Configured PCI runtime PM, zram/sysctl tuning, and journald/coredump caps."
+}
+
 configure_gamemode() {
   local src="$REPO_DIR/etc/gamemode.ini"
   [[ -f "$src" ]] || return 0
@@ -497,9 +554,50 @@ configure_gamemode() {
   echo "  [ok]   Installed /etc/gamemode.ini (removed user symlink so [gpu]/[custom] apply)."
 }
 
+configure_firewall() {
+  local src="$REPO_DIR/etc/nftables.conf"
+  [[ -f "$src" ]] || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /etc/nftables.conf && nft -c -f /etc/nftables.conf && systemctl enable --now nftables.service"
+    return
+  fi
+  sudo install -Dm644 "$src" /etc/nftables.conf
+  sudo nft -c -f /etc/nftables.conf
+  sudo systemctl enable --now nftables.service
+  echo "  [ok]   Configured zero-overhead kernel nftables workstation firewall."
+}
+
+configure_vpn() {
+  local bin="$REPO_DIR/usr/local/bin/wg-switch"
+  local sud="$REPO_DIR/etc/sudoers.d/wg-switch"
+  [[ -f "$bin" && -f "$sud" ]] || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /usr/local/bin/wg-switch and /etc/sudoers.d/wg-switch (0440)"
+    return
+  fi
+  sudo install -Dm755 "$bin" /usr/local/bin/wg-switch
+  sudo install -Dm440 -o root -g root "$sud" /etc/sudoers.d/wg-switch
+  sudo visudo -cf /etc/sudoers.d/wg-switch >/dev/null
+  sudo install -dm755 /var/lib/wg-switch
+  echo "  [ok]   Configured zero-overhead WireGuard VPN switcher (wg-switch + vpnpick)."
+}
+
+configure_earlyoom() {
+  local cfg="$REPO_DIR/etc/default/earlyoom"
+  [[ -f "$cfg" ]] || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /etc/default/earlyoom, disable systemd-oomd.service, enable earlyoom.service"
+    return
+  fi
+  sudo install -Dm644 "$cfg" /etc/default/earlyoom
+  sudo systemctl disable --now systemd-oomd.service >/dev/null 2>&1 || true
+  sudo systemctl enable --now earlyoom.service
+  echo "  [ok]   Configured earlyoom (~0.4 MiB per-PID OOM protection; disabled systemd-oomd)."
+}
+
 enable_base_services() {
-  local sys_svcs=(iwd.service systemd-networkd.service systemd-resolved.service bluetooth.service)
-  local usr_svcs=(pipewire-pulse.service wireplumber.service xdg-user-dirs.service)
+  local sys_svcs=(iwd.service systemd-networkd.service systemd-resolved.service bluetooth.service nftables.service earlyoom.service paccache.timer)
+  local usr_svcs=(pipewire-pulse.service wireplumber.service xdg-user-dirs.service battery-notify.timer)
 
   for svc in "${sys_svcs[@]}"; do
     if ! systemctl is-enabled "$svc" >/dev/null 2>&1; then
@@ -567,7 +665,7 @@ build_wl_widgets() {
     return 0
   fi
   if [[ $DRY_RUN -eq 1 ]]; then
-    echo "  [dry]  wayland-scanner + gcc -O2 -Wall -Wextra -> ~/.local/bin/{wallpick,calpick,audiopick,btpick,wifipick,syspick,eqpick}"
+    echo "  [dry]  wayland-scanner + gcc -O2 -Wall -Wextra -> ~/.local/bin/{wallpick,calpick,audiopick,btpick,wifipick,vpnpick,syspick,eqpick,shotpick,shotdraw,clippick,lockwl,polkit-wl}"
     return 0
   fi
   local bdir
@@ -580,6 +678,8 @@ build_wl_widgets() {
   wayland-scanner private-code  /usr/share/wayland-protocols/stable/viewporter/viewporter.xml "$bdir/viewporter-protocol.c"
   wayland-scanner client-header /usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml "$bdir/fractional-scale-v1-client-protocol.h"
   wayland-scanner private-code  /usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml "$bdir/fractional-scale-v1-protocol.c"
+  wayland-scanner client-header /usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml "$bdir/ext-session-lock-v1-client-protocol.h"
+  wayland-scanner private-code  /usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml "$bdir/ext-session-lock-v1-protocol.c"
   mkdir -p "$HOME/.local/bin"
   local common_flags
   common_flags="$(pkg-config --cflags --libs wayland-client wayland-cursor cairo-ft freetype2 xkbcommon)"
@@ -594,12 +694,24 @@ build_wl_widgets() {
   # shellcheck disable=SC2086
   gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/wifipick"  "$dir/wifipick.c"  "$bdir"/*.c $common_flags -lm -lpthread
   # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/vpnpick"   "$dir/vpnpick.c"   "$bdir"/*.c $common_flags -lm -lpthread
+  # shellcheck disable=SC2086
   gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/syspick"   "$dir/syspick.c"   "$bdir"/*.c $common_flags -lm
   # shellcheck disable=SC2086
   gcc -O2 -Wall -Wextra -Wno-unused-function -I"$bdir" -I"$dir" -o "$HOME/.local/bin/eqpick" "$dir/eqpick.c" "$bdir"/*.c $common_flags $(pkg-config --cflags --libs libpipewire-0.3) -lm -lpthread
+  # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/shotpick"  "$dir/shotpick.c"  "$bdir"/*.c $common_flags -lm
+  # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/shotdraw"  "$dir/shotdraw.c"  "$bdir"/*.c $common_flags -lm
+  # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/clippick"  "$dir/clippick.c"  "$bdir"/*.c $common_flags -lm -lpthread
+  # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/lockwl"    "$dir/lockwl.c"    "$bdir"/*.c $common_flags $(pkg-config --cflags --libs libjpeg) -lpam -lm -lpthread
+  # shellcheck disable=SC2046
+  gcc -O2 -Wall -Wextra -o "$HOME/.local/bin/polkit-wl" "$dir/polkit-wl.c" $(pkg-config --cflags --libs polkit-agent-1)
   rm -rf "$bdir"
-  strip -s "$HOME/.local/bin"/{wallpick,calpick,audiopick,btpick,wifipick,syspick,eqpick} 2>/dev/null || true
-  echo "  [ok]   Built pure-Wayland widgets: wallpick, calpick, audiopick, btpick, wifipick, syspick, eqpick."
+  strip -s "$HOME/.local/bin"/{wallpick,calpick,audiopick,btpick,wifipick,vpnpick,syspick,eqpick,shotpick,shotdraw,clippick,lockwl,polkit-wl} 2>/dev/null || true
+  echo "  [ok]   Built pure-Wayland widgets: wallpick, calpick, audiopick, btpick, wifipick, vpnpick, syspick, eqpick, shotpick, shotdraw, clippick, lockwl, polkit-wl."
 }
 
 link_hidden_apps() {
@@ -636,17 +748,31 @@ if group_selected "core"; then
     if ! pacman -Qi qt6ct >/dev/null 2>&1; then
       install_pacman_pkgs qt6ct
     fi
-    ensure_yay
-    install_aur_pkgs "${CORE_AUR_PKGS[@]}"
+    if [[ ${#CORE_AUR_PKGS[@]} -gt 0 ]]; then
+      ensure_yay
+      install_aur_pkgs "${CORE_AUR_PKGS[@]}"
+    fi
   fi
   link_configs "${MANDATORY_CFGS[@]}"
+  link_one "$SRC_DIR/wireplumber/scripts/app-route-rules.lua" "$HOME/.local/share/wireplumber/scripts/app-route-rules.lua" "wp-app-route-rules.lua"
+  link_one "$SRC_DIR/systemd/user/battery-notify.service" "$DEST_DIR/systemd/user/battery-notify.service" "systemd-battery-notify.service"
+  link_one "$SRC_DIR/systemd/user/battery-notify.timer"   "$DEST_DIR/systemd/user/battery-notify.timer"   "systemd-battery-notify.timer"
+  link_one "$SRC_DIR/systemd/user/pipewire.service.d/10-mem.conf"       "$DEST_DIR/systemd/user/pipewire.service.d/10-mem.conf"       "systemd-pipewire-mem.conf"
+  link_one "$SRC_DIR/systemd/user/pipewire-pulse.service.d/10-mem.conf" "$DEST_DIR/systemd/user/pipewire-pulse.service.d/10-mem.conf" "systemd-pipewire-pulse-mem.conf"
+  link_one "$SRC_DIR/systemd/user/wireplumber.service.d/10-mem.conf"    "$DEST_DIR/systemd/user/wireplumber.service.d/10-mem.conf"    "systemd-wireplumber-mem.conf"
   link_hidden_apps
   link_local_bins
   link_one "$REPO_DIR/wallpapers" "$HOME/Pictures/Wallpapers" "wallpapers"
   apply_gsettings
   configure_greetd
   configure_network
+  configure_vpn
+  configure_firewall
+  configure_earlyoom
   configure_power_profile
+  configure_power_memory_tuning
+  configure_bluetooth_notify
+  configure_battery_notify
   configure_plymouth
   enable_base_services
   mask_bloat_services
@@ -715,7 +841,7 @@ fi
 
 # --- PART 2D: Optional Visual Polish ---
 if group_selected "polish"; then
-  echo "[5/5] Optional Visual Polish (waypaper, bibata-cursor-theme, qt6ct-kde)"
+  echo "[5/5] Optional Visual Polish (bibata-cursor-theme, qt6ct-kde)"
   if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install optional AUR polish packages?" "n"; then
     install_aur_pkgs "${POLISH_AUR_PKGS[@]}"
     apply_gsettings

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Screenshot & Draw
+Comment=Smart screenshot capture with fast Void Rose annotation
+Exec=/home/gabs/.local/bin/shotpick --draw
+Icon=applets-screenshooter
+Categories=Utility;
+Keywords=screenshot;capture;draw;annotate;shotpick;shotdraw;

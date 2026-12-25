@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Clipboard
+Comment=Browse and paste clipboard history
+Exec=/home/gabs/.local/bin/clippick
+Icon=edit-paste
+Categories=Utility;
+Keywords=clipboard;history;paste;copy;cliphist;clippick;

@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic safety-net battery threshold check (0 MB idle)
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=60s
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

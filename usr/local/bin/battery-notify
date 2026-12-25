@@ -1,0 +1,113 @@
+#!/bin/sh
+# Zero-overhead stateful battery notifier (0 MB idle).
+# Triggered immediately by udev (BAT*/ACAD change) + 60s systemd user timer safety net.
+# State lives in /run/user/<uid>/battery-notify.state so Waybar reloads never misfire.
+
+set -u
+
+FULL_PCT=100
+LOW_PCT=10
+CRIT_PCT=3
+
+# Find battery sysfs node
+bat=""
+for d in /sys/class/power_supply/BAT*; do
+    [ -r "$d/capacity" ] && [ -r "$d/status" ] && { bat="$d"; break; }
+done
+[ -n "$bat" ] || exit 0
+
+cap=$(cat "$bat/capacity" 2>/dev/null || true)
+status=$(cat "$bat/status" 2>/dev/null || true)
+case "$cap" in
+    ''|*[!0-9]*) exit 0 ;;
+esac
+
+# Find active desktop user session (/run/user/<uid>/bus)
+uid=""
+user=""
+for bus in /run/user/*/bus; do
+    [ -S "$bus" ] || continue
+    d="${bus%/bus}"
+    u="${d##*/}"
+    case "$u" in
+        [0-9]*)
+            uid="$u"
+            user=$(id -nu "$uid" 2>/dev/null || true)
+            [ -n "$user" ] && break
+            ;;
+    esac
+done
+[ -n "$uid" ] || exit 0
+
+rt="/run/user/$uid"
+state="$rt/battery-notify.state"
+lock="$rt/battery-notify.lock"
+
+exec 9>"$lock" || exit 0
+flock -n 9 || exit 0
+
+write_state() {
+    printf '%s\n' "$1" > "$state"
+    chmod 644 "$state" 2>/dev/null || true
+}
+
+send_note() {
+    urg="$1"; timeout="$2"; ico="$3"; title="$4"; body="$5"
+    if [ "$(id -u)" -eq 0 ]; then
+        runuser -u "$user" -- env \
+            XDG_RUNTIME_DIR="$rt" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" \
+            notify-send -a Battery -u "$urg" -t "$timeout" \
+            -h "string:x-canonical-private-synchronous:battery" \
+            -i "$ico" "$title" "$body" >/dev/null 2>&1 || true
+    else
+        notify-send -a Battery -u "$urg" -t "$timeout" \
+            -h "string:x-canonical-private-synchronous:battery" \
+            -i "$ico" "$title" "$body" >/dev/null 2>&1 || true
+    fi
+}
+
+# Session-start seed: avoid nagging "full" if booting already plugged in at 100%
+if [ "${1:-}" = "--init" ]; then
+    if [ "$status" != "Discharging" ] && { [ "$status" = "Full" ] || [ "$cap" -ge "$FULL_PCT" ]; }; then
+        write_state "full"
+    elif [ ! -f "$state" ]; then
+        write_state "normal"
+    fi
+    exit 0
+fi
+
+last="normal"
+[ -r "$state" ] && last=$(cat "$state" 2>/dev/null || echo "normal")
+
+if [ "$status" = "Discharging" ]; then
+    if [ "$cap" -le "$CRIT_PCT" ]; then
+        if [ "$last" != "crit" ]; then
+            send_note "critical" "0" "battery-empty" "Battery critical" "${cap}% remaining — plug in now"
+            write_state "crit"
+        fi
+    elif [ "$cap" -le "$LOW_PCT" ]; then
+        if [ "$last" != "low" ] && [ "$last" != "crit" ]; then
+            send_note "normal" "4000" "battery-low" "Battery low" "${cap}% remaining"
+            write_state "low"
+        fi
+    elif [ "$cap" -gt $((LOW_PCT + 2)) ] && [ "$last" != "normal" ]; then
+        write_state "normal"
+    fi
+else
+    # Charging / Full / Not charging (AC connected)
+    if [ "$last" = "crit" ]; then
+        # Automatically clear the sticky 3% critical alert once plugged in
+        send_note "normal" "2500" "battery-good-charging" "Charging" "${cap}% — charger connected"
+        last="normal"
+        write_state "normal"
+    fi
+    if [ "$status" = "Full" ] || [ "$cap" -ge "$FULL_PCT" ]; then
+        if [ "$last" != "full" ]; then
+            send_note "normal" "4000" "battery-full-charged" "Battery full" "${cap}% — unplug charger"
+            write_state "full"
+        fi
+    elif [ "$cap" -le $((FULL_PCT - 5)) ] && [ "$last" != "normal" ]; then
+        write_state "normal"
+    fi
+fi

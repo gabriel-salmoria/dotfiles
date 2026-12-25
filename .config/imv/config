@@ -1,0 +1,24 @@
+[options]
+background = 09090b
+overlay = false
+overlay_font = JetBrainsMono Nerd Font:11
+overlay_text_color = e4e4e7
+overlay_background_color = 09090b
+overlay_background_alpha = ff
+scaling_mode = shrink
+upscaling_method = linear
+loop_input = true
+
+[binds]
+q = quit
+Escape = quit
+j = next
+l = next
+Right = next
+k = prev
+h = prev
+Left = prev
+f = fullscreen
+r = rotate by 90
+0 = reset
+i = overlay

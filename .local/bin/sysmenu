@@ -1,2 +1,0 @@
-#!/bin/sh
-exec /home/gabs/.local/bin/syspick "$@"

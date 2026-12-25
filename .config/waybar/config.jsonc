@@ -15,9 +15,11 @@
 
   "modules-right": [
     "tray",
+    "custom/status",
     "backlight",
     "wireplumber",
     "network",
+    "custom/vpn",
     "bluetooth",
     "group/battery-power",
     "custom/power"
@@ -31,7 +33,7 @@
 
   "clock": {
     "format": "{:%a %d %b  %H:%M}",
-    "tooltip-format": "{:%A, %d %B %Y}\nClick: calendar\nRight-click: 3 months",
+    "tooltip": false,
     "on-click": "/home/gabs/.local/bin/calpick",
     "on-click-right": "/home/gabs/.local/bin/calpick -3"
   },
@@ -39,9 +41,9 @@
   "backlight": {
     "format": "{icon} {percent}%",
     "format-icons": ["󰃞", "󰃟", "󰃠"],
-    "tooltip": true,
-    "tooltip-format": "Brightness {percent}%\nClick: slider\nScroll: adjust",
+    "tooltip": false,
     "on-click": "/home/gabs/.local/bin/syspick --brightness",
+    "on-click-right": "/home/gabs/.local/bin/syspick --displays --center",
     "on-scroll-up": "brightnessctl set +5%",
     "on-scroll-down": "brightnessctl set 5%-"
   },
@@ -50,22 +52,32 @@
     "format": "{icon} {volume}%",
     "format-muted": "󰖁 muted",
     "format-icons": ["󰕿", "󰖀", "󰕾"],
+    "tooltip": false,
     "on-click": "/home/gabs/.local/bin/audiopick",
     "on-click-right": "/home/gabs/.local/bin/audiopick --full",
     "on-click-middle": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
     "on-scroll-up": "wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+",
-    "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-",
-    "tooltip-format": "{node_name} ({volume}%)\nClick: audio\nRight-click: mixer\nMiddle-click: mute"
+    "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"
   },
 
   "network": {
     "format-wifi": "󰤨  {essid}",
     "format-ethernet": "󰈀 {ifname}",
     "format-disconnected": "󰤭 off",
-    "tooltip-format": "{ifname}: {ipaddr}/{cidr}\nSignal: {signalStrength}%\nClick: networks\nRight-click: scan & manage",
+    "tooltip": false,
     "on-click": "/home/gabs/.local/bin/wifipick",
     "on-click-right": "/home/gabs/.local/bin/wifipick --full",
     "max-length": 18
+  },
+
+  "custom/vpn": {
+    "exec": "/usr/local/bin/wg-switch status",
+    "return-type": "json",
+    "tooltip": false,
+    "interval": "once",
+    "signal": 10,
+    "on-click": "/home/gabs/.local/bin/vpnpick",
+    "on-click-right": "/usr/local/bin/wg-switch quick"
   },
 
   "bluetooth": {
@@ -73,7 +85,7 @@
     "format-connected": "󰂱 {device_alias}",
     "format-connected-battery": "󰂱 {device_alias} {device_battery_percentage}%",
     "format-off": "󰂲",
-    "tooltip-format": "{controller_alias}\n{num_connections} connected\nClick: devices\nRight-click: scan & pair",
+    "tooltip": false,
     "on-click": "/home/gabs/.local/bin/btpick",
     "on-click-right": "/home/gabs/.local/bin/btpick --full",
     "max-length": 18
@@ -89,18 +101,14 @@
 
   "battery": {
     "states": {
-      "warning": 25,
-      "critical": 12
-    },
-    "events": {
-      "on-discharging-warning": "notify-send -u normal -t 5000 'Battery low' '25% remaining'",
-      "on-discharging-critical": "notify-send -u critical -t 0 'Battery critical' '12% remaining — plug in'"
+      "warning": 10,
+      "critical": 3
     },
     "format": "{icon} {capacity}%",
     "format-charging": "󰂄 {capacity}%",
     "format-plugged": "󰚥 {capacity}%",
     "format-icons": ["󰁺", "󰁼", "󰁾", "󰂀", "󰁹"],
-    "tooltip-format": "{timeTo} ({power:.1f}W)\nClick: power menu\nRight-click: cycle mode\nMiddle-click: auto",
+    "tooltip": false,
     "on-click": "/home/gabs/.local/bin/syspick --power",
     "on-click-right": "/usr/local/bin/power-epp-sync cycle",
     "on-click-middle": "/usr/local/bin/power-epp-sync auto"
@@ -109,6 +117,7 @@
   "custom/power-profile": {
     "exec": "/usr/local/bin/power-epp-sync status",
     "return-type": "json",
+    "tooltip": false,
     "interval": "once",
     "signal": 8,
     "on-click": "/home/gabs/.local/bin/syspick --power",
@@ -121,9 +130,18 @@
     "spacing": 8
   },
 
+  "custom/status": {
+    "exec": "/home/gabs/.local/bin/bar-status",
+    "return-type": "json",
+    "tooltip": false,
+    "interval": "once",
+    "signal": 9,
+    "on-click": "sh -c 'if pgrep -x wf-recorder >/dev/null; then pkill -INT -x wf-recorder; sleep 0.1; elif makoctl mode 2>/dev/null | grep -qx do-not-disturb; then makoctl mode -r do-not-disturb; fi; pkill -x -RTMIN+9 waybar 2>/dev/null || true'"
+  },
+
   "custom/power": {
     "format": "󰐥",
-    "tooltip-format": "System",
+    "tooltip": false,
     "on-click": "/home/gabs/.local/bin/syspick"
   }
 }

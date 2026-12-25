@@ -22,5 +22,16 @@ text-color=fafafa
 text-clear-color=fafafa
 text-ver-color=fafafa
 text-wrong-color=f472b6
+show-keyboard-layout
+indicator-caps-lock
+layout-bg-color=09090bff
+layout-border-color=27272aff
+layout-text-color=e4e4e7
+ring-caps-lock-color=fde68a
+inside-caps-lock-color=09090bff
+line-caps-lock-color=00000000
+text-caps-lock-color=fde68a
+caps-lock-key-hl-color=fde68a
+caps-lock-bs-hl-color=a1a1aa
 show-failed-attempts
 ignore-empty-password

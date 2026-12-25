@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Displays
+Comment=Switch external monitor layout and scale
+Exec=/home/gabs/.local/bin/syspick --displays --center
+Icon=preferences-desktop-display
+Categories=Settings;
+Keywords=display;monitor;hdmi;screen;resolution;scale;extend;mirror;
