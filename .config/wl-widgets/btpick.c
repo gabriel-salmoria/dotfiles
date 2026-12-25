@@ -600,7 +600,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     wl_draw_icon_btn(card, cr, s->full ? "󰊔" : "󰊓", s->mode_x, s->mode_y, BTN_SZ, 12.5, s->hov_mode, false);
 
     cairo_save(cr);
-    cairo_rectangle(cr, x - 2.0, s->body_y - 2.0, w + 4.0, s->body_h + 4.0);
+    cairo_rectangle(cr, 1.0, s->body_y - 2.0, card->card_w - 2.0, s->body_h + 4.0);
     cairo_clip(cr);
 
     double y = s->body_y - s->scroll_y;
@@ -636,13 +636,13 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
             }
         } else {
             wl_rounded_rect(cr, x + 0.5, y + 0.5, w - 1.0, 34.0, t->inner_radius);
-            wl_set_color(cr, t->surface); cairo_fill_preserve(cr);
-            wl_set_color(cr, t->accent); cairo_set_line_width(cr, 1.0); cairo_stroke(cr);
-            wl_draw_icon(card, cr, "❯", x + 14.0, y + 17.0, 12.0, true, t->accent);
+            wl_set_color(cr, t->bg); cairo_fill_preserve(cr);
+            wl_set_color(cr, t->fg); cairo_set_line_width(cr, 1.0); cairo_stroke(cr);
+            wl_draw_icon(card, cr, "❯", x + 14.0, y + 17.0, 12.0, true, t->fg_bright);
             double adv = 0.0;
             if (pinp[0]) adv = wl_draw_text(card, cr, pinp, x + 26.0, y + 17.0, 13.0, true, t->fg_bright, WL_ALIGN_LEFT);
             else wl_draw_text(card, cr, "Enter PIN / Passkey", x + 26.0, y + 17.0, 11.5, false, t->muted, WL_ALIGN_LEFT);
-            wl_set_color(cr, t->accent);
+            wl_set_color(cr, t->fg_bright);
             cairo_rectangle(cr, floor(x + 26.0 + adv + 2.0), floor(y + 10.0), 1.5, 14.0);
             cairo_fill(cr);
             y += 44.0;
@@ -667,13 +667,12 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
                 wl_draw_row_bg(card, cr, x, y, w, ROW_H, hot);
                 double cy = y + ROW_H * 0.5;
 
-                /* Semantic hardware icon replaces blank left gutter */
-                wl_draw_icon(card, cr, bt_icon_glyph(d->icon), x + 15.0, cy, 13.0, false,
-                             d->connected ? t->fg_bright : (hot ? t->fg : t->muted));
+                /* Unified dot-led row: left dot marks connected device */
+                wl_draw_status_dot(card, cr, x + 11.0, cy, d->connected);
 
                 bool show_forget = (s->full && (s->hov_paired == i || s->confirm_forget == i));
                 double right_pad = (s->confirm_forget == i) ? 84.0 : (show_forget ? 64.0 : 54.0);
-                wl_draw_text_ellipsis(card, cr, d->name, x + 31.0, cy, w - right_pad - 31.0, 12.0, d->connected,
+                wl_draw_text_ellipsis(card, cr, d->name, x + 24.0, cy, w - right_pad - 24.0, 12.0, d->connected,
                                       (d->connected || hot) ? t->fg_bright : t->fg);
 
                 double meta_rx = show_forget ? (x + w - 30.0) : (x + w - 10.0);
@@ -691,9 +690,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
                     } else if (d->connected && d->battery >= 0) {
                         char bat[12];
                         snprintf(bat, sizeof(bat), "%d%%", d->battery);
-                        wl_draw_text(card, cr, bat, meta_rx, cy, 11.0, false, t->fg, WL_ALIGN_RIGHT);
-                    } else if (d->connected && !show_forget) {
-                        wl_draw_dot(cr, x + w - 12.0, cy, 3.0, t->fg_bright);
+                        wl_draw_text(card, cr, bat, meta_rx, cy, 11.0, false, t->muted, WL_ALIGN_RIGHT);
                     }
                     if (show_forget) {
                         wl_draw_icon(card, cr, "󰅖", x + w - 14.0, cy, 13.0, false,
@@ -712,7 +709,10 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
             double nhy = y + 11.0;
             wl_draw_text(card, cr, "Nearby", x + 2.0, nhy, 12.5, true, t->fg_bright, WL_ALIGN_LEFT);
             s->scan_x = x + w - BTN_SZ; s->scan_y = nhy - BTN_SZ * 0.5;
-            wl_draw_icon_btn(card, cr, "󰑐", s->scan_x, s->scan_y, BTN_SZ, 13.5, s->hov_scan, s->discovering);
+            wl_draw_icon_btn(card, cr, "󰑐", s->scan_x, s->scan_y, BTN_SZ, 13.5, s->hov_scan, false);
+            if (s->discovering && !s->hov_scan) {
+                wl_draw_icon(card, cr, "󰑐", s->scan_x + BTN_SZ * 0.5, s->scan_y + BTN_SZ * 0.5, 13.5, false, t->fg_bright);
+            }
             y += 26.0;
 
             int nn = vis_nearby(s);

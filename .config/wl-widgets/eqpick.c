@@ -9,7 +9,7 @@
 #include "wl_card.h"
 #include "../pipewire/pweq_core.h"
 
-#define EQ_W        760.0
+#define EQ_W        796.0
 #define EQ_H        408.0
 #define PAD_X       18.0
 #define PAD_TOP     14.0
@@ -19,7 +19,11 @@
 #define FADER_TOP_G 14.0
 #define BTN_SZ      24.0
 #define FADER_DB    12.0  /* visual slider span ±12 dB; scroll/keys allow ±15 dB */
-#define DRAWER_ROW  32.0
+#define DRAWER_ROW  30.0
+#define PRE_COL_W   42.0
+#define PRE_SEP_GAP 14.0
+#define BAND_NONE   (-2)
+#define BAND_PREAMP (-1)
 
 typedef enum {
     VIEW_MAIN = 0,
@@ -69,12 +73,15 @@ typedef struct {
 
     /* Layout geometry */
     double curve_x, curve_y, curve_w, curve_h;
+    double pre_col_x, pre_col_w, pre_sep_x;
     double fader_x, fader_y, fader_w, fader_h;
     double col_w, track_y0, track_y1;
 
+    /* Floating overlay menu rect */
+    double menu_x, menu_y, menu_w, menu_h;
+
     /* Header hit boxes */
     double prof_x, prof_y, prof_w, prof_h;
-    double pre_x, pre_y, pre_w, pre_h;
     double ab_x, ab_y, ab_w, ab_h;
     double preset_x, preset_y;
     double undo_x, undo_y;
@@ -82,9 +89,9 @@ typedef struct {
     double sw_x, sw_y;
 
     /* Interaction */
-    int sel_band;     /* 0..19 */
-    int hov_band;     /* -1 or 0..19 */
-    bool hov_prof, hov_pre, hov_ab, hov_preset, hov_undo, hov_flat, hov_sw;
+    int sel_band;     /* BAND_NONE (-2), BAND_PREAMP (-1), or 0..19 */
+    int hov_band;     /* BAND_NONE (-2), BAND_PREAMP (-1), or 0..19 */
+    bool hov_prof, hov_ab, hov_preset, hov_undo, hov_flat, hov_sw;
     bool dragging;
     int drag_band;
     bool undo_pushed_for_drag;
@@ -306,12 +313,12 @@ static void draw_curve(WlCard *card, cairo_t *cr, EqApp *s) {
     const EqState *st = &p->st;
 
     double x = s->curve_x, y = s->curve_y, w = s->curve_w, h = s->curve_h;
-    wl_rounded_rect(cr, x, y, w, h, t->inner_radius);
-    wl_set_color(cr, t->surface);
-    cairo_fill(cr);
+    /* Flat on primary plane (#09090b) divided by full-bleed hairlines above & below */
+    wl_draw_divider(card, cr, 0, y, 0);
+    wl_draw_divider(card, cr, 0, y + h, 0);
 
     cairo_save(cr);
-    wl_rounded_rect(cr, x, y, w, h, t->inner_radius);
+    cairo_rectangle(cr, x, y + 1.0, w, h - 2.0);
     cairo_clip(cr);
 
     double pad_v = 14.0;
@@ -386,7 +393,7 @@ static void draw_curve(WlCard *card, cairo_t *cr, EqApp *s) {
             if (den > 1e-18 && num > 1e-18) db += 10.0 * log10(num / den);
         }
         if (db > max_db) max_db = db;
-        double draw_db = db;
+        double draw_db = db + (double)st->preamp_db;
         if (draw_db > span_db) draw_db = span_db;
         if (draw_db < -span_db) draw_db = -span_db;
         double px = x + frac * w;
@@ -396,55 +403,88 @@ static void draw_curve(WlCard *card, cairo_t *cr, EqApp *s) {
     }
 
     bool muted_curve = st->bypassed || s->ab_active;
-    bool clipping = (!muted_curve && (max_db + (double)st->preamp_db) > 0.15);
-    WlColor ccol = muted_curve ? t->muted : (clipping ? t->warn : t->accent);
+    (void)max_db;
+    WlColor ccol = muted_curve ? t->muted : t->accent;
     wl_set_color(cr, ccol);
     cairo_set_line_width(cr, 2.0);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
     cairo_stroke(cr);
 
-    /* Band highlight dot along curve for selected/hovered band */
-    int hi_b = (s->hov_band >= 0) ? s->hov_band : s->sel_band;
-    if (hi_b >= 0 && hi_b < NUM_BANDS) {
+    /* Band / Preamp highlight & quiet live telemetry top-right inside curve panel */
+    int hi_b = (s->hov_band != BAND_NONE) ? s->hov_band : s->sel_band;
+    if (hi_b == BAND_PREAMP) {
+        char info[48];
+        snprintf(info, sizeof(info), "Preamp  %+.1f dB", (double)st->preamp_db);
+        wl_draw_text(card, cr, info, x + w - 4.0, y + 13.0, 10.5, false, t->muted, WL_ALIGN_RIGHT);
+    } else if (hi_b >= 0 && hi_b < NUM_BANDS) {
         double f = st->bands[hi_b].freq;
         double frac = (log(f) - log_min) / (log_max - log_min);
-        double db = st->bands[hi_b].gain;
+        double db = st->bands[hi_b].gain + st->preamp_db;
         if (db > span_db) db = span_db;
         if (db < -span_db) db = -span_db;
         double bx = x + frac * w;
         double by = cy0 - (db / span_db) * half_h;
-        wl_draw_dot(cr, bx, by, 5.0, t->surface);
+        wl_draw_dot(cr, bx, by, 5.0, t->bg);
         wl_draw_dot(cr, bx, by, 3.2, muted_curve ? t->muted : t->fg_bright);
 
-        /* Quiet live telemetry top-right inside curve panel */
         char fb[16], info[64];
         format_freq_short(st->bands[hi_b].freq, fb, sizeof(fb));
         snprintf(info, sizeof(info), "%s Hz  %+.1f dB  Q %.2f",
                  fb, (double)st->bands[hi_b].gain, (double)st->bands[hi_b].q);
-        wl_draw_text(card, cr, info, x + w - 10.0, y + 12.0, 10.5, false, t->muted, WL_ALIGN_RIGHT);
+        wl_draw_text(card, cr, info, x + w - 4.0, y + 13.0, 10.5, false, t->muted, WL_ALIGN_RIGHT);
     }
 
-    /* Left-edge scale labels (+12 / 0 / -12) & quiet hover hint for header buttons */
-    wl_draw_text(card, cr, "+12", x + 8.0, y + 12.0, 9.5, false, t->muted, WL_ALIGN_LEFT);
-    wl_draw_text(card, cr, "-12", x + 8.0, y + h - 11.0, 9.5, false, t->muted, WL_ALIGN_LEFT);
-
-    const char *hh = NULL;
-    if (s->hov_pre)         hh = "Click: auto-preamp · Scroll: adjust";
-    else if (s->hov_ab)     hh = "Loudness-matched A/B compare";
-    else if (s->hov_preset) hh = "Load or save presets";
-    else if (s->hov_undo)   hh = "Undo";
-    else if (s->hov_flat)   hh = "Reset all bands to 0 dB";
-    else if (s->hov_sw)     hh = (p && p->st.bypassed) ? "Enable EQ" : "Bypass EQ";
-    if (hh) {
-        wl_draw_text(card, cr, hh, x + 36.0, y + 12.0, 10.5, false, t->fg, WL_ALIGN_LEFT);
-    }
+    /* Left-edge scale labels (+12 / -12) — zero hover tutorial essays */
+    wl_draw_text(card, cr, "+12", x + 2.0, y + 13.0, 9.5, false, t->muted, WL_ALIGN_LEFT);
+    wl_draw_text(card, cr, "-12", x + 2.0, y + h - 12.0, 9.5, false, t->muted, WL_ALIGN_LEFT);
 
     cairo_restore(cr);
+}
 
-    wl_rounded_rect(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, t->inner_radius);
+static void draw_one_fader(WlCard *card, cairo_t *cr, EqApp *s,
+                           double col_x, double col_w, double gain_db,
+                           const char *label, bool hot, bool muted_curve) {
+    const WlTheme *t = &card->theme;
+    double cy0 = (s->track_y0 + s->track_y1) * 0.5;
+    double half_t = (s->track_y1 - s->track_y0) * 0.5;
+    double cx = col_x + col_w * 0.5;
+
+    if (hot) {
+        wl_draw_row_bg(card, cr, col_x + 2.0, s->fader_y, col_w - 4.0, s->fader_h, true);
+    }
+
+    /* Vertical track */
+    wl_rounded_rect(cr, cx - 1.5, s->track_y0, 3.0, s->track_y1 - s->track_y0, 1.5);
+    wl_set_color(cr, t->surface_hover);
+    cairo_fill(cr);
+
+    /* Subtle 0 dB tick */
+    cairo_move_to(cr, floor(cx - 5.0), floor(cy0) + 0.5);
+    cairo_line_to(cr, floor(cx + 5.0), floor(cy0) + 0.5);
     wl_set_color(cr, t->border);
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
+
+    double g = clampf((float)gain_db, (float)-FADER_DB, (float)FADER_DB);
+    double ky = cy0 - (g / FADER_DB) * half_t;
+
+    /* Accent fill from 0 dB to knob */
+    if (fabs(ky - cy0) > 0.8) {
+        double fy0 = ky < cy0 ? ky : cy0;
+        double fh  = fabs(ky - cy0);
+        wl_rounded_rect(cr, cx - 1.5, fy0, 3.0, fh, 1.5);
+        wl_set_color(cr, muted_curve ? t->muted : t->accent);
+        cairo_fill(cr);
+    }
+
+    /* Knob */
+    double kr = hot ? 4.8 : 3.8;
+    wl_draw_dot(cr, cx, ky, kr + 1.3, hot ? t->surface_hover : t->bg);
+    wl_draw_dot(cr, cx, ky, kr, muted_curve ? t->muted : (hot ? t->fg_bright : t->fg));
+
+    /* Label below */
+    wl_draw_text(card, cr, label, cx, s->track_y1 + 18.0, 9.5, hot,
+                 hot ? t->fg_bright : t->muted, WL_ALIGN_CENTER);
 }
 
 static void draw_faders(WlCard *card, cairo_t *cr, EqApp *s) {
@@ -454,95 +494,106 @@ static void draw_faders(WlCard *card, cairo_t *cr, EqApp *s) {
     const EqState *st = &p->st;
     bool muted_curve = st->bypassed || s->ab_active;
 
-    double cy0 = (s->track_y0 + s->track_y1) * 0.5;
-    double half_t = (s->track_y1 - s->track_y0) * 0.5;
+    /* Dedicated left vertical Preamp fader (matching original TUI pweq layout) */
+    bool pre_hot = (s->hov_band == BAND_PREAMP || s->sel_band == BAND_PREAMP ||
+                    (s->dragging && s->drag_band == BAND_PREAMP));
+    draw_one_fader(card, cr, s, s->pre_col_x, s->pre_col_w, (double)st->preamp_db,
+                   "Pre", pre_hot, muted_curve);
+
+    /* Crisp 1px vertical hairline separating Preamp from the 20 frequency bands */
+    cairo_move_to(cr, floor(s->pre_sep_x) + 0.5, s->fader_y + 4.0);
+    cairo_line_to(cr, floor(s->pre_sep_x) + 0.5, s->fader_y + s->fader_h - 6.0);
+    wl_set_color(cr, t->border);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
 
     for (int i = 0; i < NUM_BANDS; i++) {
         double col_x = s->fader_x + i * s->col_w;
-        double cx = col_x + s->col_w * 0.5;
         bool hot = (s->hov_band == i || s->sel_band == i || (s->dragging && s->drag_band == i));
-
-        if (hot) {
-            wl_draw_row_bg(card, cr, col_x + 2.0, s->fader_y, s->col_w - 4.0, s->fader_h, true);
-        }
-
-        /* Vertical track */
-        wl_rounded_rect(cr, cx - 1.5, s->track_y0, 3.0, s->track_y1 - s->track_y0, 1.5);
-        wl_set_color(cr, t->surface_hover);
-        cairo_fill(cr);
-
-        /* Subtle 0 dB tick */
-        cairo_move_to(cr, floor(cx - 5.0), floor(cy0) + 0.5);
-        cairo_line_to(cr, floor(cx + 5.0), floor(cy0) + 0.5);
-        wl_set_color(cr, t->border);
-        cairo_set_line_width(cr, 1.0);
-        cairo_stroke(cr);
-
-        double g = clampf(st->bands[i].gain, (float)-FADER_DB, (float)FADER_DB);
-        double ky = cy0 - (g / FADER_DB) * half_t;
-
-        /* Accent fill from 0 dB to knob */
-        if (fabs(ky - cy0) > 0.8) {
-            double fy0 = ky < cy0 ? ky : cy0;
-            double fh  = fabs(ky - cy0);
-            wl_rounded_rect(cr, cx - 1.5, fy0, 3.0, fh, 1.5);
-            wl_set_color(cr, muted_curve ? t->muted : t->accent);
-            cairo_fill(cr);
-        }
-
-        /* Knob */
-        double kr = hot ? 4.8 : 3.8;
-        wl_draw_dot(cr, cx, ky, kr + 1.3, hot ? t->surface_hover : t->bg);
-        wl_draw_dot(cr, cx, ky, kr, muted_curve ? t->muted : (hot ? t->fg_bright : t->fg));
-
-        /* Frequency label below */
         char fl[12];
         format_freq_short(st->bands[i].freq, fl, sizeof(fl));
-        wl_draw_text(card, cr, fl, cx, s->track_y1 + 18.0, 9.5, hot,
-                     hot ? t->fg_bright : t->muted, WL_ALIGN_CENTER);
+        draw_one_fader(card, cr, s, col_x, s->col_w, (double)st->bands[i].gain, fl, hot, muted_curve);
     }
 }
 
-static void draw_drawer(WlCard *card, cairo_t *cr, EqApp *s) {
+static void compute_floating_menu_rect(WlCard *card, EqApp *s) {
+    double mw = (s->view == VIEW_PROFILES) ? 286.0 : 256.0;
+    double mx = (s->view == VIEW_PROFILES) ? s->prof_x : (s->preset_x + BTN_SZ - mw);
+    if (mx < PAD_X) mx = PAD_X;
+    if (mx + mw > card->card_w - PAD_X) mx = card->card_w - PAD_X - mw;
+    double my = PAD_TOP + HDR_H + 6.0;
+
+    double mh;
+    if (s->view == VIEW_PRESETS && s->ask_save_preset) {
+        mh = 84.0;
+    } else {
+        int count = (s->view == VIEW_PRESETS) ? s->npresets : s->npmenu;
+        if (count < 1) count = 1;
+        mh = count * (DRAWER_ROW + 2.0) + 10.0;
+        double max_h = card->card_h - my - PAD_BOT;
+        if (mh > max_h) mh = max_h;
+    }
+    s->menu_x = mx;
+    s->menu_y = my;
+    s->menu_w = mw;
+    s->menu_h = mh;
+}
+
+static void draw_floating_menu(WlCard *card, cairo_t *cr, EqApp *s) {
+    if (s->view == VIEW_MAIN) return;
     const WlTheme *t = &card->theme;
-    double x = PAD_X, w = card->card_w - 2.0 * PAD_X;
-    double y0 = PAD_TOP + HDR_H + 10.0;
-    double h  = card->card_h - y0 - PAD_BOT;
+    compute_floating_menu_rect(card, s);
+
+    double mx = s->menu_x, my = s->menu_y, mw = s->menu_w, mh = s->menu_h;
+
+    /* Solid opaque floating overlay card (Specimen 03: zero layout shift, zero backdrop dim) */
+    wl_rounded_rect(cr, mx, my, mw, mh, 8.0);
+    wl_set_color(cr, t->bg);
+    cairo_fill(cr);
+
+    wl_rounded_rect(cr, mx + 0.5, my + 0.5, mw - 1.0, mh - 1.0, 7.5);
+    wl_set_color(cr, t->border);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
 
     if (s->view == VIEW_PRESETS && s->ask_save_preset) {
-        double sy = y0 + 8.0;
-        wl_draw_text(card, cr, "Preset name", x + 2.0, sy + 8.0, 12.0, true, t->fg_bright, WL_ALIGN_LEFT);
-        sy += 24.0;
-        wl_rounded_rect(cr, x + 0.5, sy + 0.5, w - 1.0, 34.0, t->inner_radius);
-        wl_set_color(cr, t->surface); cairo_fill_preserve(cr);
-        wl_set_color(cr, t->accent); cairo_set_line_width(cr, 1.0); cairo_stroke(cr);
-        wl_draw_icon(card, cr, "❯", x + 14.0, sy + 17.0, 12.0, true, t->accent);
+        double ix = mx + 12.0, iw = mw - 24.0, sy = my + 12.0;
+        wl_draw_text(card, cr, "Save preset", ix, sy + 7.0, 11.5, true, t->fg_bright, WL_ALIGN_LEFT);
+        sy += 22.0;
+        wl_rounded_rect(cr, ix + 0.5, sy + 0.5, iw - 1.0, 32.0, t->inner_radius);
+        wl_set_color(cr, t->bg); cairo_fill_preserve(cr);
+        wl_set_color(cr, t->fg); cairo_set_line_width(cr, 1.0); cairo_stroke(cr);
+        wl_draw_icon(card, cr, "❯", ix + 12.0, sy + 16.0, 11.5, true, t->fg_bright);
         double adv = 0.0;
-        if (s->save_len > 0) adv = wl_draw_text(card, cr, s->save_name, x + 26.0, sy + 17.0, 12.0, false, t->fg_bright, WL_ALIGN_LEFT);
-        else wl_draw_text(card, cr, "e.g. my-headphones", x + 26.0, sy + 17.0, 12.0, false, t->muted, WL_ALIGN_LEFT);
-        wl_set_color(cr, t->accent);
-        cairo_rectangle(cr, floor(x + 26.0 + adv + 1.5), floor(sy + 10.0), 1.5, 14.0);
+        if (s->save_len > 0) adv = wl_draw_text(card, cr, s->save_name, ix + 24.0, sy + 16.0, 11.5, false, t->fg_bright, WL_ALIGN_LEFT);
+        else wl_draw_text(card, cr, "name...", ix + 24.0, sy + 16.0, 11.5, false, t->muted, WL_ALIGN_LEFT);
+        wl_set_color(cr, t->fg_bright);
+        cairo_rectangle(cr, floor(ix + 24.0 + adv + 1.5), floor(sy + 9.0), 1.5, 14.0);
         cairo_fill(cr);
         return;
     }
 
     int count = (s->view == VIEW_PRESETS) ? s->npresets : s->npmenu;
+    double body_y = my + 5.0;
+    double body_h = mh - 10.0;
     double total_h = count * (DRAWER_ROW + 2.0);
-    s->drawer_max_scroll = (total_h > h) ? (total_h - h) : 0.0;
+    s->drawer_max_scroll = (total_h > body_h) ? (total_h - body_h) : 0.0;
     if (s->drawer_scroll > s->drawer_max_scroll) s->drawer_scroll = s->drawer_max_scroll;
     if (s->drawer_scroll < 0.0) s->drawer_scroll = 0.0;
 
+    double row_w = (s->drawer_max_scroll > 0.5) ? (mw - 18.0) : (mw - 10.0);
+
     cairo_save(cr);
-    cairo_rectangle(cr, x - 2.0, y0 - 2.0, w + 4.0, h + 4.0);
+    cairo_rectangle(cr, mx + 2.0, body_y, mw - 4.0, body_h);
     cairo_clip(cr);
 
-    double y = y0 - s->drawer_scroll;
+    double y = body_y - s->drawer_scroll;
     for (int i = 0; i < count; i++) {
         bool hot = (s->drawer_hov == i || s->drawer_kb == i);
-        wl_draw_row_bg(card, cr, x, y, w, DRAWER_ROW, hot);
+        wl_draw_row_bg(card, cr, mx + 5.0, y, row_w, DRAWER_ROW, hot);
         double cy = y + DRAWER_ROW * 0.5;
         if (s->view == VIEW_PRESETS) {
-            wl_draw_text_ellipsis(card, cr, s->presets[i], x + 14.0, cy, w - 28.0, 12.0, hot,
+            wl_draw_text_ellipsis(card, cr, s->presets[i], mx + 14.0, cy, row_w - 18.0, 11.5, hot,
                                   hot ? t->fg_bright : t->fg);
         } else {
             ProfMenuItem *pm = &s->pmenu[i];
@@ -550,24 +601,24 @@ static void draw_drawer(WlCard *card, cairo_t *cr, EqApp *s) {
                 EqProfile *pr = &s->profiles[pm->prof_idx];
                 bool is_cur = (pm->prof_idx == s->cur);
                 bool online = pw_client_node_online(&s->pw, pr->node_name);
-                wl_draw_status_dot(card, cr, x + 12.0, cy, is_cur);
-                wl_draw_text_ellipsis(card, cr, pr->label, x + 26.0, cy, w - 120.0, 12.0, is_cur,
+                if (is_cur) wl_draw_dot(cr, mx + 15.0, cy, 2.7, t->fg_bright);
+                wl_draw_text_ellipsis(card, cr, pr->label, mx + 27.0, cy, row_w - 88.0, 11.5, is_cur,
                                       (is_cur || hot) ? t->fg_bright : t->fg);
-                wl_draw_text(card, cr, online ? "online" : "offline", x + w - 12.0, cy, 10.5, false,
+                wl_draw_text(card, cr, online ? "online" : "offline", mx + 5.0 + row_w - 10.0, cy, 10.0, false,
                              online ? t->fg : t->muted, WL_ALIGN_RIGHT);
             } else {
                 char add_lbl[144];
                 const char *dn = pm->sink.nick[0] ? pm->sink.nick : pm->sink.description;
-                snprintf(add_lbl, sizeof(add_lbl), "+ Add profile for %s", dn[0] ? dn : pm->sink.node_name);
-                wl_draw_text_ellipsis(card, cr, add_lbl, x + 26.0, cy, w - 40.0, 12.0, false,
-                                      hot ? t->accent : t->muted);
+                snprintf(add_lbl, sizeof(add_lbl), "+ Add %s", dn[0] ? dn : pm->sink.node_name);
+                wl_draw_text_ellipsis(card, cr, add_lbl, mx + 27.0, cy, row_w - 32.0, 11.5, false,
+                                      hot ? t->fg_bright : t->muted);
             }
         }
         y += DRAWER_ROW + 2.0;
     }
 
     cairo_restore(cr);
-    wl_draw_scrollbar(card, cr, card->card_w - 6.0, y0, h, s->drawer_scroll, s->drawer_max_scroll);
+    wl_draw_scrollbar(card, cr, mx + mw - 6.0, body_y, body_h, s->drawer_scroll, s->drawer_max_scroll);
 }
 
 static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
@@ -577,31 +628,27 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     double x = PAD_X, w = card->card_w - 2.0 * PAD_X;
     double hy = PAD_TOP + HDR_H * 0.5 - 1.0;
 
-    /* ---- Header ---- */
-    const char *title = (s->view == VIEW_PRESETS) ? "Presets"
-                      : (s->view == VIEW_PROFILES) ? "Audio Profiles" : "Equalizer";
-    double tw = wl_draw_text(card, cr, title, x + 2.0, hy, 13.0, true, t->fg_bright, WL_ALIGN_LEFT);
+    /* ---- Header (always stable; pickers float cleanly over EQ) ---- */
+    double tw = wl_draw_text(card, cr, "Equalizer", x + 2.0, hy, 13.0, true, t->fg_bright, WL_ALIGN_LEFT);
 
-    /* Profile pill right next to title */
-    s->prof_x = x + tw + 14.0;
+    /* Quiet inline profile trigger (flat at rest, surface fill on hover/open) */
+    s->prof_x = x + tw + 12.0;
     s->prof_y = hy - 11.0;
     s->prof_h = 22.0;
     const char *plbl = p ? p->label : "Global";
-    wl_select_font(card, cr, 11.0, false);
+    wl_select_font(card, cr, 11.5, false);
     cairo_text_extents_t pext;
     cairo_text_extents(cr, plbl, &pext);
-    s->prof_w = pext.x_advance + 44.0;
+    s->prof_w = pext.x_advance + 28.0;
     if (s->prof_w > 260.0) s->prof_w = 260.0;
 
-    wl_rounded_rect(cr, s->prof_x, s->prof_y, s->prof_w, s->prof_h, t->inner_radius);
-    wl_set_color(cr, (s->hov_prof || s->view == VIEW_PROFILES) ? t->surface_hover : t->surface);
-    cairo_fill(cr);
-    bool online = p && pw_client_node_online(&s->pw, p->node_name);
-    if (online) wl_draw_dot(cr, s->prof_x + 10.0, hy, 2.6, t->fg_bright);
-    wl_draw_text_ellipsis(card, cr, plbl, s->prof_x + (online ? 18.0 : 10.0), hy,
-                          s->prof_w - (online ? 34.0 : 26.0), 11.0, false,
+    if (s->hov_prof || s->view == VIEW_PROFILES) {
+        wl_draw_row_bg(card, cr, s->prof_x, s->prof_y, s->prof_w, s->prof_h, true);
+    }
+    wl_draw_text_ellipsis(card, cr, plbl, s->prof_x + 8.0, hy,
+                          s->prof_w - 24.0, 11.5, false,
                           (s->hov_prof || s->view == VIEW_PROFILES) ? t->fg_bright : t->fg);
-    wl_draw_icon(card, cr, "󰅀", s->prof_x + s->prof_w - 10.0, hy, 11.0, false, t->muted);
+    wl_draw_icon(card, cr, (s->view == VIEW_PROFILES) ? "󰅃" : "󰅀", s->prof_x + s->prof_w - 10.0, hy, 10.5, false, t->muted);
 
     /* Right header controls (right to left) */
     s->sw_x = x + w - 28.0; s->sw_y = hy - 7.5;
@@ -615,7 +662,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
 
     s->preset_x = s->undo_x - BTN_SZ - 2.0; s->preset_y = s->flat_y;
     wl_draw_icon_btn(card, cr, "󰈙", s->preset_x, s->preset_y, BTN_SZ, 13.0,
-                     s->hov_preset, s->view == VIEW_PRESETS);
+                     s->hov_preset || s->view == VIEW_PRESETS, false);
 
     /* A/B pill */
     s->ab_w = 34.0; s->ab_h = 22.0;
@@ -628,26 +675,10 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     wl_draw_text(card, cr, "A/B", s->ab_x + s->ab_w * 0.5, hy, 11.0, s->ab_active,
                  s->ab_active ? t->accent_fg : (s->hov_ab ? t->fg_bright : t->muted), WL_ALIGN_CENTER);
 
-    /* Preamp readout pill (click = Auto-Preamp, scroll = adjust) */
-    char pbuf[24];
-    float pdb = p ? p->st.preamp_db : 0.0f;
-    snprintf(pbuf, sizeof(pbuf), "Pre %+.1f", (double)pdb);
-    s->pre_w = 82.0; s->pre_h = 22.0;
-    s->pre_x = s->ab_x - s->pre_w - 6.0; s->pre_y = hy - 11.0;
-    if (s->hov_pre) {
-        wl_rounded_rect(cr, s->pre_x, s->pre_y, s->pre_w, s->pre_h, t->inner_radius);
-        wl_set_color(cr, t->surface_hover);
-        cairo_fill(cr);
-    }
-    wl_draw_text(card, cr, pbuf, s->pre_x + s->pre_w * 0.5, hy, 11.0, false,
-                 s->hov_pre ? t->fg_bright : t->muted, WL_ALIGN_CENTER);
-
-    if (s->view != VIEW_MAIN) {
-        draw_drawer(card, cr, s);
-    } else {
-        draw_curve(card, cr, s);
-        draw_faders(card, cr, s);
-    }
+    /* Always keep EQ curve and faders fixed in place; floating picker draws on top */
+    draw_curve(card, cr, s);
+    draw_faders(card, cr, s);
+    draw_floating_menu(card, cr, s);
 }
 
 static bool hit(double cx, double cy, double x, double y, double w, double h) {
@@ -655,7 +686,8 @@ static bool hit(double cx, double cy, double x, double y, double w, double h) {
 }
 
 static int band_from_x(const EqApp *s, double cx) {
-    if (cx < s->fader_x || cx >= s->fader_x + s->fader_w) return -1;
+    if (cx >= s->pre_col_x && cx < s->pre_col_x + s->pre_col_w) return BAND_PREAMP;
+    if (cx < s->fader_x || cx >= s->fader_x + s->fader_w) return BAND_NONE;
     int b = (int)floor((cx - s->fader_x) / s->col_w);
     if (b < 0) b = 0;
     if (b >= NUM_BANDS) b = NUM_BANDS - 1;
@@ -665,9 +697,13 @@ static int band_from_x(const EqApp *s, double cx) {
 static void apply_fader_drag(EqApp *s, double cx, double cy, bool force) {
     EqProfile *p = cur_prof(s);
     if (!p) return;
-    int b = band_from_x(s, cx);
-    if (b < 0) b = s->drag_band;
-    if (b < 0 || b >= NUM_BANDS) return;
+    int b = s->drag_band;
+    if (b == BAND_NONE) b = band_from_x(s, cx);
+    else if (b >= 0) {
+        int hb = band_from_x(s, cx);
+        if (hb >= 0) b = hb;
+    }
+    if (b == BAND_NONE) return;
     s->drag_band = b;
     s->sel_band = b;
 
@@ -677,11 +713,21 @@ static void apply_fader_drag(EqApp *s, double cx, double cy, bool force) {
     if (frac > 1.0) frac = 1.0;
     if (frac < -1.0) frac = -1.0;
     float db = roundf((float)(frac * FADER_DB) * 2.0f) / 2.0f; /* crisp 0.5 dB steps */
-    if (fabsf(p->st.bands[b].gain - db) > 0.01f) {
-        cancel_ab(s);
-        if (!s->undo_pushed_for_drag) { push_undo(s); s->undo_pushed_for_drag = true; }
-        p->st.bands[b].gain = clampf(db, GAIN_MIN, GAIN_MAX);
-        mark_band_dirty(s, b);
+
+    if (b == BAND_PREAMP) {
+        if (fabsf(p->st.preamp_db - db) > 0.01f) {
+            cancel_ab(s);
+            if (!s->undo_pushed_for_drag) { push_undo(s); s->undo_pushed_for_drag = true; }
+            p->st.preamp_db = clampf(db, PREAMP_MIN, PREAMP_MAX);
+            mark_preamp_dirty(s);
+        }
+    } else if (b >= 0 && b < NUM_BANDS) {
+        if (fabsf(p->st.bands[b].gain - db) > 0.01f) {
+            cancel_ab(s);
+            if (!s->undo_pushed_for_drag) { push_undo(s); s->undo_pushed_for_drag = true; }
+            p->st.bands[b].gain = clampf(db, GAIN_MIN, GAIN_MAX);
+            mark_band_dirty(s, b);
+        }
     }
     flush_pw(s, force);
 }
@@ -695,38 +741,37 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
     }
 
     int ob = s->hov_band, od = s->drawer_hov;
-    bool o1 = s->hov_prof, o2 = s->hov_pre, o3 = s->hov_ab;
+    bool o1 = s->hov_prof, o3 = s->hov_ab;
     bool o4 = s->hov_preset, o5 = s->hov_undo, o6 = s->hov_flat, o7 = s->hov_sw;
 
     s->hov_prof   = hit(cx, cy, s->prof_x, s->prof_y, s->prof_w, s->prof_h);
-    s->hov_pre    = hit(cx, cy, s->pre_x, s->pre_y, s->pre_w, s->pre_h);
     s->hov_ab     = hit(cx, cy, s->ab_x, s->ab_y, s->ab_w, s->ab_h);
     s->hov_preset = hit(cx, cy, s->preset_x, s->preset_y, BTN_SZ, BTN_SZ);
     s->hov_undo   = hit(cx, cy, s->undo_x, s->undo_y, BTN_SZ, BTN_SZ);
     s->hov_flat   = hit(cx, cy, s->flat_x, s->flat_y, BTN_SZ, BTN_SZ);
     s->hov_sw     = hit(cx, cy, s->sw_x - 3, s->sw_y - 4, 34, 23);
 
-    s->hov_band = -1;
+    s->hov_band = BAND_NONE;
     s->drawer_hov = -1;
     if (s->view == VIEW_MAIN) {
         if (cy >= s->fader_y && cy <= s->fader_y + s->fader_h) {
             s->hov_band = band_from_x(s, cx);
         }
-    } else {
-        double y0 = PAD_TOP + HDR_H + 10.0;
-        double h  = card->card_h - y0 - PAD_BOT;
-        if (cx >= PAD_X && cx <= card->card_w - PAD_X && cy >= y0 && cy <= y0 + h) {
-            int idx = (int)floor((cy - y0 + s->drawer_scroll) / (DRAWER_ROW + 2.0));
+    } else if (!s->ask_save_preset) {
+        double body_y = s->menu_y + 5.0;
+        double body_h = s->menu_h - 10.0;
+        if (cx >= s->menu_x && cx <= s->menu_x + s->menu_w && cy >= body_y && cy <= body_y + body_h) {
+            int idx = (int)floor((cy - body_y + s->drawer_scroll) / (DRAWER_ROW + 2.0));
             int count = (s->view == VIEW_PRESETS) ? s->npresets : s->npmenu;
             if (idx >= 0 && idx < count) { s->drawer_hov = idx; s->drawer_kb = -1; }
         }
     }
 
-    if (ob != s->hov_band || od != s->drawer_hov || o1 != s->hov_prof || o2 != s->hov_pre ||
+    if (ob != s->hov_band || od != s->drawer_hov || o1 != s->hov_prof ||
         o3 != s->hov_ab || o4 != s->hov_preset || o5 != s->hov_undo || o6 != s->hov_flat || o7 != s->hov_sw) {
         wl_card_redraw(card);
     }
-    return s->hov_band >= 0 || s->drawer_hov >= 0 || s->hov_prof || s->hov_pre ||
+    return s->hov_band != BAND_NONE || s->drawer_hov >= 0 || s->hov_prof ||
            s->hov_ab || s->hov_preset || s->hov_undo || s->hov_flat || s->hov_sw;
 }
 
@@ -777,44 +822,63 @@ static void activate_drawer(WlCard *card, EqApp *s, int idx) {
 
 static void cb_click(WlCard *card, double cx, double cy, uint32_t btn, void *ud) {
     EqApp *s = (EqApp *)ud;
-    if (btn == BTN_MIDDLE && s->view == VIEW_MAIN && s->hov_band >= 0) {
+    if (btn == BTN_MIDDLE && s->view == VIEW_MAIN && s->hov_band != BAND_NONE) {
         EqProfile *p = cur_prof(s);
         if (p) {
             cancel_ab(s);
             push_undo(s);
-            p->st.bands[s->hov_band].gain = 0.0f;
-            mark_band_dirty(s, s->hov_band);
+            if (s->hov_band == BAND_PREAMP) {
+                p->st.preamp_db = 0.0f;
+                mark_preamp_dirty(s);
+            } else if (s->hov_band >= 0 && s->hov_band < NUM_BANDS) {
+                p->st.bands[s->hov_band].gain = 0.0f;
+                mark_band_dirty(s, s->hov_band);
+            }
             flush_pw(s, true);
             wl_card_redraw(card);
         }
         return;
     }
+    if (btn == BTN_RIGHT && s->view == VIEW_MAIN && s->hov_band == BAND_PREAMP) {
+        auto_preamp(s);
+        wl_card_redraw(card);
+        return;
+    }
     if (btn != BTN_LEFT) return;
+
+    /* If a floating menu is open, handle menu clicks or dismiss on outside click */
+    if (s->view != VIEW_MAIN) {
+        if (s->hov_prof && s->view == VIEW_PROFILES) { s->view = VIEW_MAIN; wl_card_redraw(card); return; }
+        if (s->hov_preset && s->view == VIEW_PRESETS) { s->view = VIEW_MAIN; s->ask_save_preset = false; wl_card_redraw(card); return; }
+        if (s->hov_prof) { build_profile_menu(s); s->view = VIEW_PROFILES; s->ask_save_preset = false; s->drawer_kb = s->cur; s->drawer_scroll = 0; wl_card_redraw(card); return; }
+        if (s->hov_preset) { scan_presets(s); s->view = VIEW_PRESETS; s->ask_save_preset = false; s->drawer_kb = 0; s->drawer_scroll = 0; wl_card_redraw(card); return; }
+        if (hit(cx, cy, s->menu_x, s->menu_y, s->menu_w, s->menu_h)) {
+            if (!s->ask_save_preset && s->drawer_hov >= 0) activate_drawer(card, s, s->drawer_hov);
+            return;
+        }
+        /* Click outside floating overlay dismisses it cleanly */
+        s->view = VIEW_MAIN;
+        s->ask_save_preset = false;
+        wl_card_redraw(card);
+        return;
+    }
 
     if (s->hov_sw)     { toggle_bypass(s); wl_card_redraw(card); return; }
     if (s->hov_flat)   { reset_flat(s); s->view = VIEW_MAIN; wl_card_redraw(card); return; }
     if (s->hov_undo)   { do_undo(s); wl_card_redraw(card); return; }
     if (s->hov_ab)     { toggle_ab(s); wl_card_redraw(card); return; }
-    if (s->hov_pre)    { auto_preamp(s); wl_card_redraw(card); return; }
     if (s->hov_preset) {
-        if (s->view == VIEW_PRESETS) s->view = VIEW_MAIN;
-        else { scan_presets(s); s->view = VIEW_PRESETS; s->drawer_kb = 0; s->drawer_scroll = 0; }
+        scan_presets(s); s->view = VIEW_PRESETS; s->ask_save_preset = false; s->drawer_kb = 0; s->drawer_scroll = 0;
         wl_card_redraw(card);
         return;
     }
     if (s->hov_prof) {
-        if (s->view == VIEW_PROFILES) s->view = VIEW_MAIN;
-        else { build_profile_menu(s); s->view = VIEW_PROFILES; s->drawer_kb = s->cur; s->drawer_scroll = 0; }
+        build_profile_menu(s); s->view = VIEW_PROFILES; s->ask_save_preset = false; s->drawer_kb = s->cur; s->drawer_scroll = 0;
         wl_card_redraw(card);
         return;
     }
 
-    if (s->view != VIEW_MAIN) {
-        if (s->drawer_hov >= 0) activate_drawer(card, s, s->drawer_hov);
-        return;
-    }
-
-    if (s->hov_band >= 0) {
+    if (s->hov_band != BAND_NONE) {
         s->dragging = true;
         s->drag_band = s->hov_band;
         s->undo_pushed_for_drag = false;
@@ -829,6 +893,7 @@ static void cb_release(WlCard *card, double cx, double cy, uint32_t btn, void *u
     if (s->dragging) {
         apply_fader_drag(s, cx, cy, true);
         s->dragging = false;
+        s->drag_band = BAND_NONE;
         s->undo_pushed_for_drag = false;
         wl_card_redraw(card);
     }
@@ -848,17 +913,15 @@ static void cb_scroll(WlCard *card, double cx, double cy, double dy, void *ud) {
     EqProfile *p = cur_prof(s);
     if (!p) return;
     float step = (dy < 0) ? 0.5f : -0.5f;
-    if (s->hov_pre) {
+    int b = (s->hov_band != BAND_NONE) ? s->hov_band : s->sel_band;
+    if (b == BAND_PREAMP) {
         cancel_ab(s);
         push_undo(s);
         p->st.preamp_db = clampf(p->st.preamp_db + step, PREAMP_MIN, PREAMP_MAX);
         mark_preamp_dirty(s);
         flush_pw(s, true);
         wl_card_redraw(card);
-        return;
-    }
-    int b = (s->hov_band >= 0) ? s->hov_band : s->sel_band;
-    if (b >= 0 && b < NUM_BANDS) {
+    } else if (b >= 0 && b < NUM_BANDS) {
         cancel_ab(s);
         push_undo(s);
         p->st.bands[b].gain = clampf(p->st.bands[b].gain + step, GAIN_MIN, GAIN_MAX);
@@ -917,34 +980,46 @@ static void cb_key(WlCard *card, xkb_keysym_t sym, const char *utf8, bool ctrl, 
             return;
         case XKB_KEY_Left:
         case XKB_KEY_h:
-            if (s->sel_band < 0) s->sel_band = 10;
-            else if (s->sel_band > 0) s->sel_band--;
+            if (s->sel_band == BAND_NONE) s->sel_band = 10;
+            else if (s->sel_band > BAND_PREAMP) s->sel_band--;
             wl_card_redraw(card);
             return;
         case XKB_KEY_Right:
         case XKB_KEY_l:
-            if (s->sel_band < 0) s->sel_band = 10;
+            if (s->sel_band == BAND_NONE) s->sel_band = 10;
             else if (s->sel_band + 1 < NUM_BANDS) s->sel_band++;
             wl_card_redraw(card);
             return;
         case XKB_KEY_Up:
         case XKB_KEY_k:
             if (p) {
-                if (s->sel_band < 0) s->sel_band = 10;
+                if (s->sel_band == BAND_NONE) s->sel_band = 10;
                 cancel_ab(s); push_undo(s);
-                if (ctrl) p->st.bands[s->sel_band].q = clampf(p->st.bands[s->sel_band].q + 0.25f, Q_MIN, Q_MAX);
-                else p->st.bands[s->sel_band].gain = clampf(p->st.bands[s->sel_band].gain + step, GAIN_MIN, GAIN_MAX);
-                mark_band_dirty(s, s->sel_band); flush_pw(s, true); wl_card_redraw(card);
+                if (s->sel_band == BAND_PREAMP) {
+                    p->st.preamp_db = clampf(p->st.preamp_db + step, PREAMP_MIN, PREAMP_MAX);
+                    mark_preamp_dirty(s);
+                } else {
+                    if (ctrl) p->st.bands[s->sel_band].q = clampf(p->st.bands[s->sel_band].q + 0.25f, Q_MIN, Q_MAX);
+                    else p->st.bands[s->sel_band].gain = clampf(p->st.bands[s->sel_band].gain + step, GAIN_MIN, GAIN_MAX);
+                    mark_band_dirty(s, s->sel_band);
+                }
+                flush_pw(s, true); wl_card_redraw(card);
             }
             return;
         case XKB_KEY_Down:
         case XKB_KEY_j:
             if (p) {
-                if (s->sel_band < 0) s->sel_band = 10;
+                if (s->sel_band == BAND_NONE) s->sel_band = 10;
                 cancel_ab(s); push_undo(s);
-                if (ctrl) p->st.bands[s->sel_band].q = clampf(p->st.bands[s->sel_band].q - 0.25f, Q_MIN, Q_MAX);
-                else p->st.bands[s->sel_band].gain = clampf(p->st.bands[s->sel_band].gain - step, GAIN_MIN, GAIN_MAX);
-                mark_band_dirty(s, s->sel_band); flush_pw(s, true); wl_card_redraw(card);
+                if (s->sel_band == BAND_PREAMP) {
+                    p->st.preamp_db = clampf(p->st.preamp_db - step, PREAMP_MIN, PREAMP_MAX);
+                    mark_preamp_dirty(s);
+                } else {
+                    if (ctrl) p->st.bands[s->sel_band].q = clampf(p->st.bands[s->sel_band].q - 0.25f, Q_MIN, Q_MAX);
+                    else p->st.bands[s->sel_band].gain = clampf(p->st.bands[s->sel_band].gain - step, GAIN_MIN, GAIN_MAX);
+                    mark_band_dirty(s, s->sel_band);
+                }
+                flush_pw(s, true); wl_card_redraw(card);
             }
             return;
         case XKB_KEY_bracketleft:
@@ -962,10 +1037,11 @@ static void cb_key(WlCard *card, xkb_keysym_t sym, const char *utf8, bool ctrl, 
             }
             return;
         case XKB_KEY_0:
-            if (p && s->sel_band >= 0) {
+            if (p && s->sel_band != BAND_NONE) {
                 cancel_ab(s); push_undo(s);
-                p->st.bands[s->sel_band].gain = 0.0f;
-                mark_band_dirty(s, s->sel_band); flush_pw(s, true); wl_card_redraw(card);
+                if (s->sel_band == BAND_PREAMP) { p->st.preamp_db = 0.0f; mark_preamp_dirty(s); }
+                else { p->st.bands[s->sel_band].gain = 0.0f; mark_band_dirty(s, s->sel_band); }
+                flush_pw(s, true); wl_card_redraw(card);
             }
             return;
         case XKB_KEY_a: auto_preamp(s); wl_card_redraw(card); return;
@@ -1021,13 +1097,20 @@ static void cb_before_loop(WlCard *card, void *ud) {
     s->curve_w = EQ_W - 2.0 * PAD_X;
     s->curve_h = CURVE_H;
 
-    s->fader_x = PAD_X;
+    s->pre_col_x = PAD_X;
+    s->pre_col_w = PRE_COL_W;
+    s->pre_sep_x = s->pre_col_x + s->pre_col_w + PRE_SEP_GAP * 0.5;
+
+    s->fader_x = s->pre_col_x + s->pre_col_w + PRE_SEP_GAP;
     s->fader_y = s->curve_y + s->curve_h + FADER_TOP_G;
-    s->fader_w = EQ_W - 2.0 * PAD_X;
+    s->fader_w = EQ_W - PAD_X - s->fader_x;
     s->fader_h = EQ_H - s->fader_y - PAD_BOT;
     s->col_w   = s->fader_w / (double)NUM_BANDS;
     s->track_y0 = s->fader_y + 10.0;
     s->track_y1 = s->fader_y + s->fader_h - 28.0;
+
+    if (s->view == VIEW_PROFILES) build_profile_menu(s);
+    else if (s->view == VIEW_PRESETS) scan_presets(s);
 
     wl_card_set_size(card, EQ_W, EQ_H);
 }
@@ -1035,16 +1118,21 @@ static void cb_before_loop(WlCard *card, void *ud) {
 int main(int argc, char **argv) {
     double t0 = wl_now_ms();
     bool bench = false;
+    EqView init_view = VIEW_MAIN;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--bench") == 0) bench = true;
+        else if (strcmp(argv[i], "--profiles") == 0) init_view = VIEW_PROFILES;
+        else if (strcmp(argv[i], "--presets") == 0) init_view = VIEW_PRESETS;
     }
 
     pw_init(&argc, &argv);
 
     EqApp s;
     memset(&s, 0, sizeof(s));
-    s.sel_band = -1;
-    s.hov_band = -1;
+    s.view = init_view;
+    s.sel_band = BAND_NONE;
+    s.hov_band = BAND_NONE;
+    s.drag_band = BAND_NONE;
     s.drawer_hov = -1;
     s.drawer_kb = -1;
 

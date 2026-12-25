@@ -385,6 +385,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     char count[32];
     snprintf(count, sizeof(count), "%zu/%zu", s->fcount, s->count);
     wl_draw_text(card, cr, count, s->grid_x + s->grid_w - 2.0, hy, 11.5, false, t->muted, WL_ALIGN_RIGHT);
+    wl_draw_divider(card, cr, 0, s->grid_y - 8.0, 0);
 
     cairo_save(cr);
     cairo_rectangle(cr, s->grid_x - 3.0, s->grid_y - 3.0, s->grid_w + 6.0, s->grid_h + 6.0);
@@ -402,7 +403,8 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
         if (y + CELL_H < s->grid_y - 4.0 || y > s->grid_y + s->grid_h + 4.0) continue;
 
         WallItem *it = &s->items[s->filtered[i]];
-        bool hi = ((int)i == s->selected || (int)i == s->hovered);
+        int active_hi = (s->hovered >= 0) ? s->hovered : s->selected;
+        bool hi = ((int)i == active_hi);
 
         cairo_save(cr);
         wl_rounded_rect(cr, x, y, CELL_W, CELL_H, t->inner_radius);

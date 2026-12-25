@@ -745,7 +745,9 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     if (s->mode == MODE_OSD) {
         double cy = card->card_h * 0.5;
         wl_draw_icon(card, cr, s->osd_icon, 22.0, cy, 14.0, false, s->osd_muted ? t->muted : t->fg_bright);
-        double bx = 40.0, bw = card->card_w - 94.0;
+        double bx = 38.0;
+        double right_pad = (strlen(s->osd_text) > 4) ? 62.0 : 50.0;
+        double bw = card->card_w - bx - right_pad;
         wl_rounded_rect(cr, bx, cy - 2.0, bw, 4.0, 2.0);
         wl_set_color(cr, t->surface_hover);
         cairo_fill(cr);
@@ -761,7 +763,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
 
     if (s->mode == MODE_ASKPASS) {
         double hy = y + HDR_H * 0.5 - 1.0;
-        wl_draw_icon(card, cr, "󰌾", x + 8.0, hy, 13.0, false, t->accent);
+        wl_draw_icon(card, cr, "󰌾", x + 8.0, hy, 13.0, false, t->fg);
         wl_draw_text(card, cr, "Authentication", x + 22.0, hy, 13.0, true, t->fg_bright, WL_ALIGN_LEFT);
         wl_draw_text(card, cr, s->ask_user, x + w - 2.0, hy, 11.0, false, t->muted, WL_ALIGN_RIGHT);
         y += HDR_H + 8.0;
@@ -770,13 +772,13 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
         y += 24.0;
 
         wl_rounded_rect(cr, x + 0.5, y + 0.5, w - 1.0, 34.0, t->inner_radius);
-        wl_set_color(cr, t->surface);
+        wl_set_color(cr, t->bg);
         cairo_fill_preserve(cr);
-        wl_set_color(cr, s->ask_retry ? t->warn : t->accent);
+        wl_set_color(cr, s->ask_retry ? t->warn : (s->pass_len > 0 ? t->fg : t->border));
         cairo_set_line_width(cr, 1.0);
         cairo_stroke(cr);
 
-        wl_draw_icon(card, cr, "❯", x + 14.0, y + 17.0, 12.0, true, t->accent);
+        wl_draw_icon(card, cr, "❯", x + 14.0, y + 17.0, 12.0, true, s->pass_len > 0 ? t->fg_bright : t->muted);
         char shown[256];
         if (s->pass_len == 0) {
             shown[0] = '\0';
@@ -801,7 +803,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
             wl_draw_text(card, cr, "Password", x + 26.0, y + 17.0, 12.0, false, t->muted, WL_ALIGN_LEFT);
         }
         double caret_x = x + 26.0 + (adv > max_tw ? max_tw : adv) + 1.5;
-        wl_set_color(cr, t->accent);
+        wl_set_color(cr, t->fg_bright);
         cairo_rectangle(cr, floor(caret_x), floor(y + 10.0), 1.5, 14.0);
         cairo_fill(cr);
 
@@ -851,14 +853,13 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
             wl_draw_row_bg(card, cr, x, y, w, ROW_H, hot);
             double cy = y + ROW_H * 0.5;
             bool danger = (i >= 4);
-            WlColor ic = (is_dnd && s->dnd_on) ? t->accent
-                       : ((hot && danger) ? t->accent : (hot ? t->fg_bright : t->muted));
-            wl_draw_icon(card, cr, SYS_ITEMS[i].icon, x + 16.0, cy, 13.0, false, ic);
-            wl_draw_text(card, cr, SYS_ITEMS[i].label, x + 34.0, cy, 12.0, hot || (is_dnd && s->dnd_on),
-                         (hot || (is_dnd && s->dnd_on)) ? t->fg_bright : t->fg, WL_ALIGN_LEFT);
             if (is_dnd && s->dnd_on) {
-                wl_draw_dot(cr, x + w - 12.0, cy, 3.0, t->accent);
+                wl_draw_dot(cr, x + 11.0, cy, 2.7, t->accent);
             }
+            WlColor tc = (hot && danger) ? t->accent
+                       : ((hot || (is_dnd && s->dnd_on)) ? t->fg_bright : t->fg);
+            wl_draw_text(card, cr, SYS_ITEMS[i].label, x + 24.0, cy, 12.0,
+                         hot || (is_dnd && s->dnd_on), tc, WL_ALIGN_LEFT);
             y += ROW_H + 2.0;
         }
     } else if (s->mode == MODE_POWER) {
@@ -875,11 +876,9 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
             bool hot = (s->hov_idx == i || s->kb_idx == i);
             wl_draw_row_bg(card, cr, x, y, w, ROW_H, hot);
             double cy = y + ROW_H * 0.5;
-            WlColor ic = (active && i == 3) ? t->accent : ((active || hot) ? t->fg_bright : t->muted);
-            wl_draw_icon(card, cr, PWR_ITEMS[i].icon, x + 16.0, cy, 13.5, false, ic);
-            wl_draw_text(card, cr, PWR_ITEMS[i].label, x + 34.0, cy, 12.0, active,
+            if (active) wl_draw_dot(cr, x + 11.0, cy, 2.7, (i == 3) ? t->accent : t->fg_bright);
+            wl_draw_text(card, cr, PWR_ITEMS[i].label, x + 24.0, cy, 12.0, active,
                          (active || hot) ? t->fg_bright : t->fg, WL_ALIGN_LEFT);
-            if (active) wl_draw_dot(cr, x + w - 12.0, cy, 3.0, (i == 3) ? t->accent : t->fg_bright);
             y += ROW_H + 2.0;
         }
     } else if (s->mode == MODE_DISPLAYS) {
@@ -905,10 +904,9 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
                        || (code == 12 && fabs(cur_sc - 1.5) < 0.05);
             wl_draw_row_bg(card, cr, x, y, w, ROW_H, hot);
             double cy = y + ROW_H * 0.5;
-            wl_draw_icon(card, cr, s->disp_icons[i], x + 16.0, cy, 13.0, false, (active || hot) ? t->fg_bright : t->muted);
-            wl_draw_text(card, cr, s->disp_labels[i], x + 34.0, cy, 12.0, active || hot,
+            if (active) wl_draw_dot(cr, x + 11.0, cy, 2.7, t->fg_bright);
+            wl_draw_text(card, cr, s->disp_labels[i], x + 24.0, cy, 12.0, active,
                          (active || hot) ? t->fg_bright : t->fg, WL_ALIGN_LEFT);
-            if (active) wl_draw_dot(cr, x + w - 12.0, cy, 3.0, t->fg_bright);
             y += ROW_H + 2.0;
         }
     } else {
@@ -937,14 +935,11 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
         wl_draw_divider(card, cr, x, y, w);
         y += 6.0;
 
-        /* Row 1: Keep Awake toggle */
+        /* Row 1: Keep Awake toggle (control row — switch responds on hover, no full-row list highlight) */
         s->awake_y = y;
-        wl_draw_row_bg(card, cr, x, y, w, ROW_H, s->hov_awake);
         double acy = y + ROW_H * 0.5;
-        wl_draw_icon(card, cr, "󰅶", x + 14.0, acy, 13.0, false,
-                     (s->keep_awake || s->hov_awake) ? t->fg_bright : t->muted);
-        wl_draw_text(card, cr, "Keep Awake", x + 32.0, acy, 12.0, s->keep_awake,
-                     (s->keep_awake || s->hov_awake) ? t->fg_bright : t->fg, WL_ALIGN_LEFT);
+        wl_draw_text(card, cr, "Keep Awake", x + 2.0, acy, 12.0, s->keep_awake,
+                     s->keep_awake ? t->fg_bright : t->fg, WL_ALIGN_LEFT);
         s->sw_x = x + w - 28.0;
         s->sw_y = acy - 7.5;
         wl_draw_switch(card, cr, s->sw_x, s->sw_y, s->keep_awake, s->hov_awake);
@@ -953,9 +948,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
         /* Row 2: Auto-dim presets (1m / 3m / 5m / Off) */
         s->dim_y = y;
         double dcy = y + ROW_H * 0.5;
-        wl_draw_icon(card, cr, "󰔛", x + 14.0, dcy, 13.0, false,
-                     s->keep_awake ? t->muted : t->fg);
-        wl_draw_text(card, cr, "Auto-dim", x + 32.0, dcy, 12.0, false,
+        wl_draw_text(card, cr, "Auto-dim", x + 2.0, dcy, 12.0, false,
                      s->keep_awake ? t->muted : t->fg, WL_ALIGN_LEFT);
         double pw = 34.0, ph = 22.0, pgap = 4.0;
         double px0 = x + w - (4.0 * pw + 3.0 * pgap);
@@ -978,9 +971,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
         /* Row 3: Auto-lock presets (2m / 5m / 10m / Off) */
         s->lock_y = y;
         double lcy = y + ROW_H * 0.5;
-        wl_draw_icon(card, cr, "󰌾", x + 14.0, lcy, 12.5, false,
-                     s->keep_awake ? t->muted : t->fg);
-        wl_draw_text(card, cr, "Auto-lock", x + 32.0, lcy, 12.0, false,
+        wl_draw_text(card, cr, "Auto-lock", x + 2.0, lcy, 12.0, false,
                      s->keep_awake ? t->muted : t->fg, WL_ALIGN_LEFT);
         for (int i = 0; i < 4; i++) {
             double px = px0 + i * (pw + pgap);
@@ -1013,8 +1004,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
                 bool hot = (s->hov_ext == i);
                 wl_draw_row_bg(card, cr, x, y, w, ROW_H, hot);
                 double ecy = y + ROW_H * 0.5;
-                wl_draw_icon(card, cr, s->disp_icons[i], x + 14.0, ecy, 13.0, false, hot ? t->fg_bright : t->muted);
-                wl_draw_text(card, cr, s->disp_labels[i], x + 32.0, ecy, 12.0, hot,
+                wl_draw_text(card, cr, s->disp_labels[i], x + 10.0, ecy, 12.0, hot,
                              hot ? t->fg_bright : t->fg, WL_ALIGN_LEFT);
                 y += ROW_H + 2.0;
             }
@@ -1024,8 +1014,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
         /* Scale row (1.0x / 1.25x / 1.5x) */
         s->scale_y = y;
         double scy = y + ROW_H * 0.5;
-        wl_draw_icon(card, cr, "󰍹", x + 14.0, scy, 13.0, false, t->fg);
-        wl_draw_text(card, cr, "Scale", x + 32.0, scy, 12.0, false, t->fg, WL_ALIGN_LEFT);
+        wl_draw_text(card, cr, "Scale", x + 2.0, scy, 12.0, false, t->fg, WL_ALIGN_LEFT);
         double sw = 44.0, sgap = 4.0;
         double sx0 = x + w - (3.0 * sw + 2.0 * sgap);
         for (int i = 0; i < 3; i++) {
@@ -1072,7 +1061,7 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
 
         s->hov_sl = (cx >= s->sl_x - 4 && cx <= s->sl_x + s->sl_w + 4 &&
                      cy >= s->sl_y && cy <= s->sl_y + s->sl_h);
-        s->hov_awake = (cx >= PAD_X && cx <= card->card_w - PAD_X &&
+        s->hov_awake = (cx >= s->sw_x - 6.0 && cx <= s->sw_x + 34.0 &&
                         cy >= s->awake_y && cy <= s->awake_y + ROW_H);
         s->hov_dim = -1;
         if (cy >= s->dim_y && cy <= s->dim_y + ROW_H) {
@@ -1283,7 +1272,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--center") == 0) s.center = true;
         else if (strcmp(argv[i], "--bench") == 0) bench = true;
     }
-    if (s.center || s.mode == MODE_PORTAL) s.kb_idx = 0;
+    if (s.mode == MODE_PORTAL) s.kb_idx = 0;
 
     if (s.mode == MODE_OSD) {
         if (try_poke_existing_osd(s.osd_kind)) return 0;

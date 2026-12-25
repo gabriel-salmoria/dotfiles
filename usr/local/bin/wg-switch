@@ -333,18 +333,22 @@ cmd_ping() {
         fi
     fi
 
-    local tmpdir
-    tmpdir="$(mktemp -d)"
-    trap 'rm -rf "$tmpdir"' RETURN
-
     local name cc label ep
-    local -A seen_ip=()
-    local pids=()
+    local -A ep_names=()
+    local -a uniq_eps=()
     while IFS=$'\t' read -r name cc label ep; do
         [[ -n "$name" && -n "$ep" ]] || continue
-        [[ -n "${seen_ip[$ep]:-}" ]] && continue
-        seen_ip["$ep"]=1
-        local ep_key="${ep//[^A-Za-z0-9_.-]/_}"
+        if [[ -z "${ep_names[$ep]:-}" ]]; then
+            uniq_eps+=("$ep")
+            ep_names["$ep"]="$name"
+        else
+            ep_names["$ep"]+=$'\n'"$name"
+        fi
+    done < "$INDEX"
+
+    local pids=()
+    for ep in "${uniq_eps[@]}"; do
+        local names_for_ep="${ep_names[$ep]}"
         (
             local ms="-1" out=""
             if [[ -n "$fwmark" ]]; then
@@ -356,24 +360,18 @@ cmd_ping() {
                 ms="$(awk -v v="${BASH_REMATCH[1]}" 'BEGIN { printf "%d", (v + 0.5) }')"
                 [[ "$ms" -lt 1 ]] && ms=1
             fi
-            printf '%s\n' "$ms" > "$tmpdir/$ep_key"
+            local n
+            while IFS= read -r n; do
+                [[ -n "$n" ]] && printf '%s\t%s\n' "$n" "$ms"
+            done <<< "$names_for_ep"
         ) &
         pids+=("$!")
-    done < "$INDEX"
+    done
 
     local pid
     for pid in "${pids[@]}"; do
         wait "$pid" 2>/dev/null || true
     done
-
-    while IFS=$'\t' read -r name cc label ep; do
-        local ep_key="${ep//[^A-Za-z0-9_.-]/_}"
-        if [[ -r "$tmpdir/$ep_key" ]]; then
-            printf '%s\t%s\n' "$name" "$(cat "$tmpdir/$ep_key")"
-        else
-            printf '%s\t-1\n' "$name"
-        fi
-    done < "$INDEX"
 }
 
 cmd_down() {

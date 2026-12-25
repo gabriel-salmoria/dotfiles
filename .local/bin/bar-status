@@ -17,16 +17,6 @@ if makoctl mode 2>/dev/null | grep -qx 'do-not-disturb'; then
     [ -z "$cls" ] && cls="dnd"
 fi
 
-# 3. Non-default keyboard layout (show only when switched away from BR)
-layout=$(mmsg get keyboardlayout 2>/dev/null)
-case "$layout" in
-    *"English (US)"*)
-        parts="${parts:+$parts  }US"
-        tips="${tips:+${tips}\\n}Keyboard: English (US)"
-        [ -z "$cls" ] && cls="layout"
-        ;;
-esac
-
 if [ -z "$parts" ]; then
     printf '{"text":"","tooltip":"","class":"empty"}\n'
 else

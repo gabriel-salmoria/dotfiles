@@ -338,7 +338,7 @@ static void toggle_recording(void) {
         if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
         execlp("sh", "sh", "-c",
                "if ! command -v wf-recorder >/dev/null 2>&1; then "
-               "  notify-send -u critical -t 3000 'Recording' 'Install wf-recorder first'; exit 1; "
+               "  notify-send -a Recording -i camera-video -u critical -t 3000 'Recording' 'Install wf-recorder first'; exit 1; "
                "fi; "
                "mkdir -p \"$HOME/Videos\"; "
                "f=\"$HOME/Videos/recording_$(date +%Y-%m-%d_%H-%M-%S).mp4\"; "

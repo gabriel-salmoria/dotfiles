@@ -29,9 +29,10 @@
 #define BTN_SZ      24.0
 #define DD_ROW_H    28.0
 #define MAX_CARD_H  620.0
-#define MAX_NODES   16
-#define MAX_APPS    20
-#define MAX_CARDS   8
+#define MAX_NODES       16
+#define MAX_APPS        20
+#define MAX_APP_STREAMS 8
+#define MAX_CARDS       8
 #define MAX_PROFS   16
 #define MAX_PLAYERS 8
 
@@ -64,15 +65,17 @@ typedef struct {
 } MediaPlayer;
 
 typedef struct {
-    int id;             /* PipeWire sink-input object.serial (pactl ID), or -1 if paused */
-    int node_id;        /* PipeWire node bound-id (for pw-metadata target.object clear) */
-    int sink_idx;       /* resolved hardware sink idx */
-    bool pinned;        /* true when explicit app.route.<key> rule is set */
+    int ids[MAX_APP_STREAMS];       /* PipeWire sink-input object.serial(s) */
+    int node_ids[MAX_APP_STREAMS];  /* PipeWire node bound-id(s) for pw-metadata */
+    int raw_sinks[MAX_APP_STREAMS];
+    int nstreams;                   /* 0 if paused MPRIS-only */
+    int sink_idx;                   /* resolved hardware sink idx */
+    bool pinned;                    /* true when explicit app.route.<key> rule is set */
     char name[96];
     char app_key[48];
     double vol;
     bool muted;
-    int mp_idx;         /* linked MediaPlayer index, or -1 */
+    int mp_idx;                     /* linked MediaPlayer index, or -1 */
     double block_y;
     double sl_x, sl_y, sl_w, sl_h;
     double mu_x, mu_y, mu_w, mu_h;
@@ -167,8 +170,8 @@ typedef struct {
     /* Interaction */
     int kb_idx;
     int hov_tab; /* -1 = none, 0 = Devices, 1 = Apps */
-    int hov_sink, hov_sink_mu_i, hov_sink_def_i;
-    int hov_src, hov_src_mu_i, hov_src_def_i;
+    int hov_sink, hov_sink_mu_i;
+    int hov_src, hov_src_mu_i;
     int hov_app_sl, hov_app_mu, hov_app_rt;
     int hov_rec_mu;
     int hov_card;
@@ -179,6 +182,10 @@ typedef struct {
 
     int drag_target; /* 0=none, 1=sink, 2=src, 100+i=app i */
     double last_cmd_ms;
+    double last_user_vol_ms;
+    bool sink_vol_dirty;
+    bool src_vol_dirty;
+    int app_vol_dirty; /* -1 = none */
 } AudioState;
 
 static void run_bg(char *const argv[]) {
@@ -190,6 +197,19 @@ static void run_bg(char *const argv[]) {
         _exit(127);
     } else if (p > 0) {
         waitpid(p, NULL, WNOHANG);
+    }
+}
+
+/* Synchronous short helper (~3ms) to eliminate pw-metadata race conditions */
+static void run_wait(char *const argv[]) {
+    pid_t p = fork();
+    if (p == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+        execvp(argv[0], argv);
+        _exit(127);
+    } else if (p > 0) {
+        waitpid(p, NULL, 0);
     }
 }
 
@@ -367,14 +387,6 @@ static void save_app_meta(const char *kind, const char *app_key, const char *val
     run_bg(av);
 }
 
-static void clear_app_meta(const char *kind, const char *app_key) {
-    if (!app_key || !app_key[0]) return;
-    char key[96];
-    snprintf(key, sizeof(key), "app.%s.%s", kind, app_key);
-    char *av[] = { "pw-metadata", "-n", "default", "-d", "0", key, NULL };
-    run_bg(av);
-}
-
 static int default_sink_idx(const AudioState *s) {
     for (int i = 0; i < s->nsinks; i++) if (s->sinks[i].is_default) return s->sinks[i].idx;
     return s->nsinks > 0 ? s->sinks[0].idx : -1;
@@ -533,8 +545,7 @@ static void refresh_streams_and_cards(AudioState *s) {
     s->ncards = 0;
     if (!s->full) return;
 
-    /* 1. Live PipeWire playback streams (sink-inputs) + link EQ filter-chain outputs to HW sinks */
-    int raw_sinks[MAX_APPS];
+    /* 1. Live PipeWire playback streams grouped per app (no unlabeled duplicate browser tabs) */
     FILE *fp = popen("LC_ALL=C pactl list sink-inputs 2>/dev/null", "r");
     if (fp) {
         int cur_id = -1, cur_sink = -1, cur_nid = -1;
@@ -553,20 +564,35 @@ static void refresh_streams_and_cards(AudioState *s) {
                             s->fmaps[fi].hw_sink_idx = cur_sink;
                         }
                     }
-                } else if (!is_virtual && s->napps < MAX_APPS) {
-                    AppStream *a = &s->apps[s->napps];
-                    memset(a, 0, sizeof(*a));
-                    a->id = cur_id;
-                    a->node_id = cur_nid;
-                    raw_sinks[s->napps] = cur_sink;
-                    a->sink_idx = cur_sink;
-                    a->vol = cur_vol;
-                    a->muted = cur_muted;
-                    a->mp_idx = -1;
+                } else if (!is_virtual) {
                     const char *lbl = app_name[0] ? app_name : (media_name[0] ? media_name : "Stream");
-                    snprintf(a->name, sizeof(a->name), "%.95s", lbl);
-                    norm_app_key(a->name, a->app_key, sizeof(a->app_key));
-                    s->napps++;
+                    char akey[48];
+                    norm_app_key(lbl, akey, sizeof(akey));
+                    AppStream *existing = NULL;
+                    for (int k = 0; k < s->napps; k++) {
+                        if (strcmp(s->apps[k].app_key, akey) == 0) { existing = &s->apps[k]; break; }
+                    }
+                    if (existing) {
+                        if (existing->nstreams < MAX_APP_STREAMS) {
+                            int idx = existing->nstreams++;
+                            existing->ids[idx] = cur_id;
+                            existing->node_ids[idx] = cur_nid;
+                            existing->raw_sinks[idx] = cur_sink;
+                        }
+                    } else if (s->napps < MAX_APPS) {
+                        AppStream *a = &s->apps[s->napps++];
+                        memset(a, 0, sizeof(*a));
+                        a->ids[0] = cur_id;
+                        a->node_ids[0] = cur_nid;
+                        a->raw_sinks[0] = cur_sink;
+                        a->nstreams = 1;
+                        a->sink_idx = cur_sink;
+                        a->vol = cur_vol;
+                        a->muted = cur_muted;
+                        a->mp_idx = -1;
+                        snprintf(a->name, sizeof(a->name), "%.95s", lbl);
+                        snprintf(a->app_key, sizeof(a->app_key), "%.47s", akey);
+                    }
                 }
                 cur_id = -1; cur_sink = -1; cur_nid = -1; cur_vol = 1.0; cur_muted = false; is_virtual = false;
                 app_name[0] = '\0'; media_name[0] = '\0'; node_name[0] = '\0';
@@ -598,7 +624,9 @@ static void refresh_streams_and_cards(AudioState *s) {
     }
 
     for (int i = 0; i < s->napps; i++) {
-        s->apps[i].sink_idx = resolve_hw_sink_idx(s, raw_sinks[i]);
+        if (s->apps[i].nstreams > 0) {
+            s->apps[i].sink_idx = resolve_hw_sink_idx(s, s->apps[i].raw_sinks[0]);
+        }
         for (int r = 0; r < s->nrules; r++) {
             if (strcmp(s->rules[r].app_key, s->apps[i].app_key) == 0 && s->rules[r].route_pw[0]) {
                 s->apps[i].pinned = true;
@@ -622,8 +650,7 @@ static void refresh_streams_and_cards(AudioState *s) {
         } else if (s->napps < MAX_APPS) {
             AppStream *a = &s->apps[s->napps++];
             memset(a, 0, sizeof(*a));
-            a->id = -1;
-            a->node_id = -1;
+            a->nstreams = 0;
             a->mp_idx = m;
             a->sink_idx = default_sink_idx(s);
             a->vol = 1.0;
@@ -823,19 +850,33 @@ static void set_wpctl_vol(const char *target, double vol) {
     char vbuf[16];
     snprintf(vbuf, sizeof(vbuf), "%.2f", vol);
     char *argv[] = { "wpctl", "set-volume", "-l", "1.5", (char *)target, vbuf, NULL };
-    run_bg(argv);
+    run_wait(argv);
+}
+
+static void sync_default_sink_vol_cache(AudioState *s, double vol, bool muted) {
+    for (int i = 0; i < s->nsinks; i++) {
+        if (s->sinks[i].is_default) { s->sinks[i].vol = vol; s->sinks[i].muted = muted; }
+    }
+}
+
+static void sync_default_src_vol_cache(AudioState *s, double vol, bool muted) {
+    for (int i = 0; i < s->nsources; i++) {
+        if (s->sources[i].is_default) { s->sources[i].vol = vol; s->sources[i].muted = muted; }
+    }
 }
 
 static void set_app_vol(const AppStream *a, double vol) {
     char vb[16];
     snprintf(vb, sizeof(vb), "%.2f", vol);
     save_app_meta("vol", a->app_key, vb);
-    if (a->id >= 0) {
-        char idb[16], pct[16];
-        snprintf(idb, sizeof(idb), "%d", a->id);
-        snprintf(pct, sizeof(pct), "%d%%", (int)llround(vol * 100.0));
-        char *argv[] = { "pactl", "set-sink-input-volume", idb, pct, NULL };
-        run_bg(argv);
+    for (int k = 0; k < a->nstreams; k++) {
+        if (a->ids[k] >= 0) {
+            char idb[16], pct[16];
+            snprintf(idb, sizeof(idb), "%d", a->ids[k]);
+            snprintf(pct, sizeof(pct), "%d%%", (int)llround(vol * 100.0));
+            char *argv[] = { "pactl", "set-sink-input-volume", idb, pct, NULL };
+            run_wait(argv);
+        }
     }
 }
 
@@ -869,6 +910,7 @@ static void open_dropdown(WlCard *card, AudioState *s, DropdownKind kind, int ta
 
 static void cb_before_loop(WlCard *card, void *ud) {
     AudioState *s = (AudioState *)ud;
+    s->app_vol_dirty = -1;
     refresh_audio_nodes(s);
     refresh_mpris(s);
     refresh_streams_and_cards(s);
@@ -876,10 +918,39 @@ static void cb_before_loop(WlCard *card, void *ud) {
     card->tick_ms = 650;
 }
 
+static void flush_pending_vol(WlCard *card, AudioState *s) {
+    double now = wl_now_ms();
+    if (s->sink_vol_dirty) {
+        s->sink_vol_dirty = false;
+        set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol);
+        s->last_cmd_ms = wl_now_ms();
+        s->last_user_vol_ms = s->last_cmd_ms;
+    }
+    if (s->src_vol_dirty) {
+        s->src_vol_dirty = false;
+        set_wpctl_vol("@DEFAULT_AUDIO_SOURCE@", s->src_vol);
+        s->last_cmd_ms = wl_now_ms();
+        s->last_user_vol_ms = s->last_cmd_ms;
+    }
+    if (s->app_vol_dirty >= 0 && s->app_vol_dirty < s->napps) {
+        int idx = s->app_vol_dirty;
+        s->app_vol_dirty = -1;
+        set_app_vol(&s->apps[idx], s->apps[idx].vol);
+        s->last_cmd_ms = wl_now_ms();
+        s->last_user_vol_ms = s->last_cmd_ms;
+    }
+    (void)now;
+    card->tick_ms = 650;
+}
+
 static void cb_tick(WlCard *card, void *ud) {
     AudioState *s = (AudioState *)ud;
-    if (s->drag_target != 0 || s->dd_kind != DD_NONE) return;
     double now = wl_now_ms();
+    if ((s->sink_vol_dirty || s->src_vol_dirty || s->app_vol_dirty >= 0) && now - s->last_cmd_ms >= 55.0) {
+        flush_pending_vol(card, s);
+        return;
+    }
+    if (s->drag_target != 0 || s->dd_kind != DD_NONE) return;
     bool redraw = false;
 
     if (s->media_refresh_at_ms > 0.0 && now >= s->media_refresh_at_ms) {
@@ -895,7 +966,7 @@ static void cb_tick(WlCard *card, void *ud) {
         redraw = true;
     }
 
-    if (now - s->last_cmd_ms >= 600.0) {
+    if (now - s->last_user_vol_ms >= 900.0) {
         FILE *fp = popen("wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null", "r");
         if (fp) {
             char line[128] = {0};
@@ -907,6 +978,7 @@ static void cb_tick(WlCard *card, void *ud) {
             pclose(fp);
             if (fabs(v - s->sink_vol) > 0.008 || m != s->sink_muted) {
                 s->sink_vol = v; s->sink_muted = m;
+                sync_default_sink_vol_cache(s, v, m);
                 redraw = true;
             }
         }
@@ -971,34 +1043,30 @@ static void draw_dropdown(WlCard *card, cairo_t *cr, AudioState *s) {
 }
 
 static void draw_device_row(WlCard *card, cairo_t *cr, AudioNode *n, double x, double y, double w,
-                            bool hot, bool is_src, bool mu_hov, bool def_hov) {
+                            bool hot, bool is_src, bool mu_hov) {
     const WlTheme *t = &card->theme;
     wl_draw_row_bg(card, cr, x, y, w, ROW_H, hot);
     double cy = y + ROW_H * 0.5;
 
-    /* Left radio dot marks CURRENT active device */
+    /* Left dot marks CURRENT active device (left-click switches) */
     if (n->is_default) {
         wl_draw_dot(cr, x + 11.0, cy, 2.7, t->fg_bright);
     }
 
     bool show_mute = (hot || n->muted);
-    bool show_def_tag = n->is_cfg_default;
-    bool show_set_def = (!n->is_cfg_default && hot);
+    bool show_pin = n->is_cfg_default;
 
     double right_pad = 10.0;
     if (show_mute) right_pad += 24.0;
-    if (show_def_tag || show_set_def) right_pad += 54.0;
+    if (show_pin) right_pad += 22.0;
 
     wl_draw_text_ellipsis(card, cr, n->name, x + 24.0, cy, w - 24.0 - right_pad, 12.0, n->is_default,
                           n->muted ? t->muted : ((n->is_default || hot) ? t->fg_bright : t->fg));
 
-    /* Quiet right-side 'default' marker (saved persistent default) or hover 'default' trigger */
-    double def_rx = show_mute ? (x + w - 28.0) : (x + w - 8.0);
-    if (show_def_tag) {
-        wl_draw_text(card, cr, "default", def_rx, cy, 10.5, false, t->muted, WL_ALIGN_RIGHT);
-    } else if (show_set_def) {
-        wl_draw_text(card, cr, "default", def_rx, cy, 10.5, def_hov,
-                     def_hov ? t->fg_bright : t->muted, WL_ALIGN_RIGHT);
+    /* Single quiet right pin marks SAVED persistent default (right-click moves; zero hover duplicates!) */
+    if (show_pin) {
+        double pin_x = show_mute ? (x + w - 34.0) : (x + w - 13.0);
+        wl_draw_icon(card, cr, "󰐃", pin_x, cy, 12.0, false, t->muted);
     }
 
     if (show_mute) {
@@ -1083,8 +1151,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
             for (int i = 0; i < s->nsinks; i++) {
                 s->sink_row_y[i] = y;
                 bool hot = (s->hov_sink == i || s->kb_idx == i);
-                draw_device_row(card, cr, &s->sinks[i], x, y, w, hot, false,
-                                s->hov_sink_mu_i == i, s->hov_sink_def_i == i);
+                draw_device_row(card, cr, &s->sinks[i], x, y, w, hot, false, s->hov_sink_mu_i == i);
                 y += ROW_H + 2.0;
             }
         }
@@ -1108,7 +1175,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
                 wl_draw_icon_btn(card, cr, playing ? "󰏤" : "󰐊", mp->play_x, my0, BTN_SZ, 13.5, r_hov && s->hov_media_btn == 2, playing);
                 wl_draw_icon_btn(card, cr, "󰒭", mp->next_x, my0, BTN_SZ, 13.0, r_hov && s->hov_media_btn == 3, false);
 
-                wl_draw_status_dot(card, cr, x + 10.0, cy, playing);
+                if (playing) wl_draw_dot(cr, x + 10.0, cy, 2.5, t->accent);
                 char mtxt[216];
                 if (mp->artist[0]) snprintf(mtxt, sizeof(mtxt), "%s — %s", mp->title, mp->artist);
                 else snprintf(mtxt, sizeof(mtxt), "%s", mp->title);
@@ -1149,8 +1216,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
             for (int i = 0; i < s->nsinks; i++) {
                 s->sink_row_y[i] = y;
                 bool hot = (s->hov_sink == i || s->kb_idx == i);
-                draw_device_row(card, cr, &s->sinks[i], x, y, w, hot, false,
-                                s->hov_sink_mu_i == i, s->hov_sink_def_i == i);
+                draw_device_row(card, cr, &s->sinks[i], x, y, w, hot, false, s->hov_sink_mu_i == i);
                 y += ROW_H + 2.0;
             }
         }
@@ -1186,8 +1252,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
             for (int i = 0; i < s->nsources; i++) {
                 s->src_row_y[i] = y;
                 bool hot = (s->hov_src == i || s->kb_idx == s->nsinks + i);
-                draw_device_row(card, cr, &s->sources[i], x, y, w, hot, true,
-                                s->hov_src_mu_i == i, s->hov_src_def_i == i);
+                draw_device_row(card, cr, &s->sources[i], x, y, w, hot, true, s->hov_src_mu_i == i);
                 y += ROW_H + 2.0;
             }
         }
@@ -1244,37 +1309,24 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
                 wl_draw_text_ellipsis(card, cr, a->name, x + 2.0, r1y, w - 210.0, 12.0, true,
                                       a->muted ? t->muted : t->fg_bright);
 
-                /* Quiet inline floating-picker trigger (no bordered web box at rest!) */
+                /* Quiet inline floating-picker trigger: <sink> ⌄ (dimmed when default, bold bright when pinned) */
                 const char *sname = sink_name_for_idx(s, a->sink_idx);
-                const char *pfx = "default · ";
                 bool dd_open = (s->dd_kind == DD_APP_SINK && s->dd_target == i);
                 bool rt_hot = (s->hov_app_rt == i || dd_open);
 
-                cairo_text_extents_t r_ext, p_ext;
-                double pfx_w = 0.0;
-                if (!a->pinned) {
-                    cairo_set_font_face(cr, card->font_reg);
-                    cairo_set_font_size(cr, 11.0);
-                    cairo_text_extents(cr, pfx, &p_ext);
-                    pfx_w = p_ext.x_advance;
-                }
+                cairo_text_extents_t r_ext;
                 cairo_set_font_face(cr, a->pinned ? card->font_bold : card->font_reg);
                 cairo_set_font_size(cr, 11.0);
                 cairo_text_extents(cr, sname, &r_ext);
-                double trig_w = pfx_w + r_ext.x_advance + 28.0;
-                if (trig_w > 224.0) trig_w = 224.0;
-                if (trig_w < 96.0) trig_w = 96.0;
+                double trig_w = r_ext.x_advance + 28.0;
+                if (trig_w > 210.0) trig_w = 210.0;
+                if (trig_w < 84.0) trig_w = 84.0;
                 a->rt_w = trig_w; a->rt_h = 22.0;
                 a->rt_x = x + w - a->rt_w; a->rt_y = r1y - 11.0;
                 if (rt_hot) {
                     wl_draw_row_bg(card, cr, a->rt_x, a->rt_y, a->rt_w, a->rt_h, true);
                 }
-                double tx0 = a->rt_x + 7.0;
-                if (!a->pinned) {
-                    wl_draw_text(card, cr, pfx, tx0, r1y, 11.0, false, t->muted, WL_ALIGN_LEFT);
-                    tx0 += pfx_w;
-                }
-                wl_draw_text_ellipsis(card, cr, sname, tx0, r1y, (a->rt_x + a->rt_w - 18.0) - tx0, 11.0, a->pinned,
+                wl_draw_text_ellipsis(card, cr, sname, a->rt_x + 7.0, r1y, a->rt_w - 24.0, 11.0, a->pinned,
                                       (rt_hot || a->pinned) ? t->fg_bright : t->fg);
                 wl_draw_icon(card, cr, dd_open ? "󰅃" : "󰅀", a->rt_x + a->rt_w - 10.0, r1y, 10.5, false,
                              rt_hot ? t->fg : t->muted);
@@ -1354,22 +1406,50 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     draw_dropdown(card, cr, s);
 }
 
-static void apply_drag(AudioState *s, double cx, bool force) {
+static void apply_drag(WlCard *card, AudioState *s, double cx, bool force) {
     double now = wl_now_ms();
-    bool send = force || (now - s->last_cmd_ms >= 30.0);
+    s->last_user_vol_ms = now;
+    bool send = force || (now - s->last_cmd_ms >= 55.0);
     if (s->drag_target == 1) {
         double f = wl_slider_frac_from_x(cx, s->sink_sl_x, s->sink_sl_w);
         s->sink_vol = f; s->sink_muted = false;
-        if (send) { set_wpctl_vol("@DEFAULT_AUDIO_SINK@", f); s->last_cmd_ms = now; }
+        sync_default_sink_vol_cache(s, f, false);
+        if (send) {
+            s->sink_vol_dirty = false;
+            set_wpctl_vol("@DEFAULT_AUDIO_SINK@", f);
+            s->last_cmd_ms = wl_now_ms();
+            s->last_user_vol_ms = s->last_cmd_ms;
+        } else {
+            s->sink_vol_dirty = true;
+            card->tick_ms = 55;
+        }
     } else if (s->drag_target == 2) {
         double f = wl_slider_frac_from_x(cx, s->src_sl_x, s->src_sl_w);
         s->src_vol = f; s->src_muted = false;
-        if (send) { set_wpctl_vol("@DEFAULT_AUDIO_SOURCE@", f); s->last_cmd_ms = now; }
+        sync_default_src_vol_cache(s, f, false);
+        if (send) {
+            s->src_vol_dirty = false;
+            set_wpctl_vol("@DEFAULT_AUDIO_SOURCE@", f);
+            s->last_cmd_ms = wl_now_ms();
+            s->last_user_vol_ms = s->last_cmd_ms;
+        } else {
+            s->src_vol_dirty = true;
+            card->tick_ms = 55;
+        }
     } else if (s->drag_target >= 100 && s->drag_target < 100 + s->napps) {
-        AppStream *a = &s->apps[s->drag_target - 100];
+        int ai = s->drag_target - 100;
+        AppStream *a = &s->apps[ai];
         double f = wl_slider_frac_from_x(cx, a->sl_x, a->sl_w);
         a->vol = f; a->muted = false;
-        if (send) { set_app_vol(a, f); s->last_cmd_ms = now; }
+        if (send) {
+            s->app_vol_dirty = -1;
+            set_app_vol(a, f);
+            s->last_cmd_ms = wl_now_ms();
+            s->last_user_vol_ms = s->last_cmd_ms;
+        } else {
+            s->app_vol_dirty = ai;
+            card->tick_ms = 55;
+        }
     }
 }
 
@@ -1380,7 +1460,7 @@ static bool hit(double cx, double cy, double x, double y, double w, double h) {
 static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
     AudioState *s = (AudioState *)ud;
     if (s->drag_target != 0) {
-        apply_drag(s, cx, false);
+        apply_drag(card, s, cx, false);
         wl_card_redraw(card);
         return true;
     }
@@ -1397,16 +1477,16 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
     }
 
     int o_tb = s->hov_tab;
-    int o_sk = s->hov_sink, o_skm = s->hov_sink_mu_i, o_skd = s->hov_sink_def_i;
-    int o_sr = s->hov_src, o_srm = s->hov_src_mu_i, o_srd = s->hov_src_def_i;
+    int o_sk = s->hov_sink, o_skm = s->hov_sink_mu_i;
+    int o_sr = s->hov_src, o_srm = s->hov_src_mu_i;
     int o_asl = s->hov_app_sl, o_amu = s->hov_app_mu, o_art = s->hov_app_rt;
     int o_rmu = s->hov_rec_mu, o_cd = s->hov_card, o_mb = s->hov_media_btn, o_mi = s->hov_media_idx;
     bool o1 = s->hov_sink_sl, o2 = s->hov_sink_mu, o3 = s->hov_src_sl, o4 = s->hov_src_mu;
     bool o5 = s->hov_eq, o6 = s->hov_mode;
 
     s->hov_tab = -1;
-    s->hov_sink = -1; s->hov_sink_mu_i = -1; s->hov_sink_def_i = -1;
-    s->hov_src = -1; s->hov_src_mu_i = -1; s->hov_src_def_i = -1;
+    s->hov_sink = -1; s->hov_sink_mu_i = -1;
+    s->hov_src = -1; s->hov_src_mu_i = -1;
     s->hov_app_sl = -1; s->hov_app_mu = -1; s->hov_app_rt = -1;
     s->hov_rec_mu = -1; s->hov_card = -1; s->hov_media_btn = 0; s->hov_media_idx = -1;
     s->hov_sink_sl = s->hov_sink_mu = s->hov_src_sl = s->hov_src_mu = false;
@@ -1420,7 +1500,6 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
 
     if (cy >= s->body_y && cy <= s->body_y + s->body_h) {
         double mu_x0 = card->card_w - PAD_X - 24.0;
-        double def_x0 = card->card_w - PAD_X - 78.0;
 
         if (!s->full || s->tab == 0) {
             s->hov_sink_sl = hit(cx, cy, s->sink_sl_x - 4, s->sink_sl_y, s->sink_sl_w + 8, s->sink_sl_h);
@@ -1430,7 +1509,6 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
                     if (cy >= s->sink_row_y[i] && cy <= s->sink_row_y[i] + ROW_H) {
                         s->hov_sink = i;
                         if (cx >= mu_x0) s->hov_sink_mu_i = i;
-                        else if (!s->sinks[i].is_cfg_default && cx >= def_x0) s->hov_sink_def_i = i;
                         break;
                     }
                 }
@@ -1456,7 +1534,6 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
                     if (cy >= s->src_row_y[i] && cy <= s->src_row_y[i] + ROW_H) {
                         s->hov_src = i;
                         if (cx >= mu_x0) s->hov_src_mu_i = i;
-                        else if (!s->sources[i].is_cfg_default && cx >= def_x0) s->hov_src_def_i = i;
                         break;
                     }
                 }
@@ -1486,8 +1563,8 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
 
     if (s->hov_sink >= 0 || s->hov_src >= 0) s->kb_idx = -1;
 
-    if (o_tb != s->hov_tab || o_sk != s->hov_sink || o_skm != s->hov_sink_mu_i || o_skd != s->hov_sink_def_i ||
-        o_sr != s->hov_src || o_srm != s->hov_src_mu_i || o_srd != s->hov_src_def_i ||
+    if (o_tb != s->hov_tab || o_sk != s->hov_sink || o_skm != s->hov_sink_mu_i ||
+        o_sr != s->hov_src || o_srm != s->hov_src_mu_i ||
         o_asl != s->hov_app_sl || o_amu != s->hov_app_mu || o_art != s->hov_app_rt ||
         o_rmu != s->hov_rec_mu || o_cd != s->hov_card || o_mb != s->hov_media_btn || o_mi != s->hov_media_idx ||
         o1 != s->hov_sink_sl || o2 != s->hov_sink_mu || o3 != s->hov_src_sl || o4 != s->hov_src_mu ||
@@ -1529,13 +1606,12 @@ static void toggle_full(WlCard *card, AudioState *s) {
     sync_size(card, s);
 }
 
-/* Switch CURRENT active sink (default.audio.sink) without altering saved default.configured.audio.sink */
+/* Switch CURRENT active sink via WirePlumber session.override hook (never reverts on volume press!) */
 static void activate_sink_current(WlCard *card, AudioState *s, int idx) {
     if (idx < 0 || idx >= s->nsinks) return;
-    char jval[192];
-    snprintf(jval, sizeof(jval), "{\"name\":\"%s\"}", s->sinks[idx].pw_name);
-    char *argv[] = { "pw-metadata", "-n", "default", "0", "default.audio.sink", jval, "Spa:String:JSON", NULL };
-    run_bg(argv);
+    char *argv[] = { "pw-metadata", "-n", "default", "0", "session.override.audio.sink", s->sinks[idx].pw_name, "Spa:String", NULL };
+    run_wait(argv);
+    s->last_user_vol_ms = wl_now_ms();
     for (int i = 0; i < s->nsinks; i++) s->sinks[i].is_default = (i == idx);
     s->sink_vol = s->sinks[idx].vol;
     s->sink_muted = s->sinks[idx].muted;
@@ -1545,11 +1621,14 @@ static void activate_sink_current(WlCard *card, AudioState *s, int idx) {
     wl_card_redraw(card);
 }
 
-/* Set PERSISTENT default sink (default.configured.audio.sink via pactl set-default-sink) */
+/* Set PERSISTENT default sink (clears session.override + sets default.configured.audio.sink) */
 static void set_sink_default(WlCard *card, AudioState *s, int idx) {
     if (idx < 0 || idx >= s->nsinks) return;
+    char *clr[] = { "pw-metadata", "-n", "default", "-d", "0", "session.override.audio.sink", NULL };
+    run_wait(clr);
     char *argv[] = { "pactl", "set-default-sink", s->sinks[idx].pw_name, NULL };
-    run_bg(argv);
+    run_wait(argv);
+    s->last_user_vol_ms = wl_now_ms();
     for (int i = 0; i < s->nsinks; i++) {
         s->sinks[i].is_cfg_default = (i == idx);
         s->sinks[i].is_default = (i == idx);
@@ -1562,24 +1641,26 @@ static void set_sink_default(WlCard *card, AudioState *s, int idx) {
     wl_card_redraw(card);
 }
 
-/* Switch CURRENT active source (default.audio.source) without altering default.configured.audio.source */
+/* Switch CURRENT active source via WirePlumber session.override hook */
 static void activate_source_current(WlCard *card, AudioState *s, int idx) {
     if (idx < 0 || idx >= s->nsources) return;
-    char jval[192];
-    snprintf(jval, sizeof(jval), "{\"name\":\"%s\"}", s->sources[idx].pw_name);
-    char *argv[] = { "pw-metadata", "-n", "default", "0", "default.audio.source", jval, "Spa:String:JSON", NULL };
-    run_bg(argv);
+    char *argv[] = { "pw-metadata", "-n", "default", "0", "session.override.audio.source", s->sources[idx].pw_name, "Spa:String", NULL };
+    run_wait(argv);
+    s->last_user_vol_ms = wl_now_ms();
     for (int i = 0; i < s->nsources; i++) s->sources[i].is_default = (i == idx);
     s->src_vol = s->sources[idx].vol;
     s->src_muted = s->sources[idx].muted;
     wl_card_redraw(card);
 }
 
-/* Set PERSISTENT default source (default.configured.audio.source) */
+/* Set PERSISTENT default source (clears session.override + sets default.configured.audio.source) */
 static void set_source_default(WlCard *card, AudioState *s, int idx) {
     if (idx < 0 || idx >= s->nsources) return;
+    char *clr[] = { "pw-metadata", "-n", "default", "-d", "0", "session.override.audio.source", NULL };
+    run_wait(clr);
     char *argv[] = { "pactl", "set-default-source", s->sources[idx].pw_name, NULL };
-    run_bg(argv);
+    run_wait(argv);
+    s->last_user_vol_ms = wl_now_ms();
     for (int i = 0; i < s->nsources; i++) {
         s->sources[i].is_cfg_default = (i == idx);
         s->sources[i].is_default = (i == idx);
@@ -1606,38 +1687,45 @@ static void select_dropdown_item(WlCard *card, AudioState *s, int idx) {
     if (s->dd_kind == DD_APP_SINK && s->dd_target >= 0 && s->dd_target < s->napps) {
         AppStream *a = &s->apps[s->dd_target];
         if (idx == 0) {
+            /* Default: synchronously clear route rule + target.object + target.node on ALL app streams */
             a->pinned = false;
-            clear_app_meta("route", a->app_key);
-            if (a->node_id >= 0) {
-                char nid[16];
-                snprintf(nid, sizeof(nid), "%d", a->node_id);
-                char *clr[] = { "pw-metadata", "-n", "default", "-d", nid, "target.object", NULL };
-                run_bg(clr);
-            }
-            int di = default_sink_idx(s);
-            a->sink_idx = di;
-            for (int k = 0; k < s->nsinks; k++) {
-                if (s->sinks[k].idx == di && a->id >= 0) {
-                    char idb[16]; snprintf(idb, sizeof(idb), "%d", a->id);
-                    char *mv[] = { "pactl", "move-sink-input", idb, s->sinks[k].pw_name, NULL };
-                    run_bg(mv);
-                    break;
+            char key[96];
+            snprintf(key, sizeof(key), "app.route.%s", a->app_key);
+            char *clr_r[] = { "pw-metadata", "-n", "default", "-d", "0", key, NULL };
+            run_wait(clr_r);
+            for (int k = 0; k < a->nstreams; k++) {
+                if (a->node_ids[k] >= 0) {
+                    char nid[16];
+                    snprintf(nid, sizeof(nid), "%d", a->node_ids[k]);
+                    char *c1[] = { "pw-metadata", "-n", "default", "-d", nid, "target.object", NULL };
+                    char *c2[] = { "pw-metadata", "-n", "default", "-d", nid, "target.node", NULL };
+                    run_wait(c1);
+                    run_wait(c2);
                 }
             }
+            a->sink_idx = default_sink_idx(s);
         } else if (idx - 1 >= 0 && idx - 1 < s->nsinks) {
+            /* Pin to specific sink via pw-metadata ONLY (zero pactl move-sink-input race) */
             AudioNode *snk = &s->sinks[idx - 1];
             a->pinned = true;
             a->sink_idx = snk->idx;
-            save_app_meta("route", a->app_key, snk->pw_name);
-            if (a->id >= 0) {
-                char idb[16];
-                snprintf(idb, sizeof(idb), "%d", a->id);
-                char *mv[] = { "pactl", "move-sink-input", idb, snk->pw_name, NULL };
-                run_bg(mv);
+            char key[96];
+            snprintf(key, sizeof(key), "app.route.%s", a->app_key);
+            char *sav_r[] = { "pw-metadata", "-n", "default", "0", key, snk->pw_name, "Spa:String", NULL };
+            run_wait(sav_r);
+            for (int k = 0; k < a->nstreams; k++) {
+                if (a->node_ids[k] >= 0) {
+                    char nid[16];
+                    snprintf(nid, sizeof(nid), "%d", a->node_ids[k]);
+                    char *c_tn[] = { "pw-metadata", "-n", "default", "-d", nid, "target.node", NULL };
+                    char *set_to[] = { "pw-metadata", "-n", "default", nid, "target.object", snk->pw_name, "Spa:String", NULL };
+                    run_wait(c_tn);
+                    run_wait(set_to);
+                }
             }
         }
         close_dropdown(s);
-        s->media_refresh_at_ms = wl_now_ms() + 350.0;
+        s->media_refresh_at_ms = wl_now_ms() + 300.0;
         wl_card_redraw(card);
         return;
     }
@@ -1713,47 +1801,49 @@ static void cb_click(WlCard *card, double cx, double cy, uint32_t btn, void *ud)
     if (!s->full || s->tab == 0) {
         if (s->hov_sink_mu) {
             char *argv[] = { "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle", NULL };
-            run_bg(argv);
+            run_wait(argv);
             s->sink_muted = !s->sink_muted;
-            for (int i = 0; i < s->nsinks; i++) if (s->sinks[i].is_default) s->sinks[i].muted = s->sink_muted;
+            sync_default_sink_vol_cache(s, s->sink_vol, s->sink_muted);
+            s->last_user_vol_ms = wl_now_ms();
             wl_card_redraw(card);
             return;
         }
-        if (s->hov_sink_sl) { s->drag_target = 1; apply_drag(s, cx, true); wl_card_redraw(card); return; }
+        if (s->hov_sink_sl) { s->drag_target = 1; apply_drag(card, s, cx, true); wl_card_redraw(card); return; }
 
         if (s->hov_sink_mu_i >= 0 && s->hov_sink_mu_i < s->nsinks) {
             AudioNode *n = &s->sinks[s->hov_sink_mu_i];
             char *argv[] = { "pactl", "set-sink-mute", n->pw_name, "toggle", NULL };
-            run_bg(argv);
+            run_wait(argv);
             n->muted = !n->muted;
             if (n->is_default) s->sink_muted = n->muted;
+            s->last_user_vol_ms = wl_now_ms();
             wl_card_redraw(card);
             return;
         }
-        if (s->hov_sink_def_i >= 0) { set_sink_default(card, s, s->hov_sink_def_i); return; }
         if (s->hov_sink >= 0) { activate_sink_current(card, s, s->hov_sink); return; }
     }
 
     if (s->full && s->tab == 0) {
         if (s->hov_src_mu) {
             char *argv[] = { "wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle", NULL };
-            run_bg(argv);
+            run_wait(argv);
             s->src_muted = !s->src_muted;
-            for (int i = 0; i < s->nsources; i++) if (s->sources[i].is_default) s->sources[i].muted = s->src_muted;
+            sync_default_src_vol_cache(s, s->src_vol, s->src_muted);
+            s->last_user_vol_ms = wl_now_ms();
             wl_card_redraw(card);
             return;
         }
-        if (s->hov_src_sl) { s->drag_target = 2; apply_drag(s, cx, true); wl_card_redraw(card); return; }
+        if (s->hov_src_sl) { s->drag_target = 2; apply_drag(card, s, cx, true); wl_card_redraw(card); return; }
         if (s->hov_src_mu_i >= 0 && s->hov_src_mu_i < s->nsources) {
             AudioNode *n = &s->sources[s->hov_src_mu_i];
             char *argv[] = { "pactl", "set-source-mute", n->pw_name, "toggle", NULL };
-            run_bg(argv);
+            run_wait(argv);
             n->muted = !n->muted;
             if (n->is_default) s->src_muted = n->muted;
+            s->last_user_vol_ms = wl_now_ms();
             wl_card_redraw(card);
             return;
         }
-        if (s->hov_src_def_i >= 0) { set_source_default(card, s, s->hov_src_def_i); return; }
         if (s->hov_src >= 0) { activate_source_current(card, s, s->hov_src); return; }
 
         if (s->hov_card >= 0 && s->hov_card < s->ncards) {
@@ -1779,17 +1869,19 @@ static void cb_click(WlCard *card, double cx, double cy, uint32_t btn, void *ud)
             AppStream *a = &s->apps[s->hov_app_mu];
             a->muted = !a->muted;
             save_app_meta("mute", a->app_key, a->muted ? "true" : "false");
-            if (a->id >= 0) {
-                char idb[16]; snprintf(idb, sizeof(idb), "%d", a->id);
-                char *argv[] = { "pactl", "set-sink-input-mute", idb, a->muted ? "1" : "0", NULL };
-                run_bg(argv);
+            for (int k = 0; k < a->nstreams; k++) {
+                if (a->ids[k] >= 0) {
+                    char idb[16]; snprintf(idb, sizeof(idb), "%d", a->ids[k]);
+                    char *argv[] = { "pactl", "set-sink-input-mute", idb, a->muted ? "1" : "0", NULL };
+                    run_bg(argv);
+                }
             }
             wl_card_redraw(card);
             return;
         }
         if (s->hov_app_sl >= 0 && s->hov_app_sl < s->napps) {
             s->drag_target = 100 + s->hov_app_sl;
-            apply_drag(s, cx, true);
+            apply_drag(card, s, cx, true);
             wl_card_redraw(card);
             return;
         }
@@ -1810,8 +1902,9 @@ static void cb_release(WlCard *card, double cx, double cy, uint32_t btn, void *u
     (void)cy; (void)btn;
     AudioState *s = (AudioState *)ud;
     if (s->drag_target != 0) {
-        apply_drag(s, cx, true);
+        apply_drag(card, s, cx, true);
         s->drag_target = 0;
+        card->tick_ms = 650;
         wl_card_redraw(card);
     }
 }
@@ -1821,21 +1914,33 @@ static void cb_scroll(WlCard *card, double cx, double cy, double dy, void *ud) {
     AudioState *s = (AudioState *)ud;
     if (s->dd_kind != DD_NONE) return;
     double delta = (dy < 0) ? 0.05 : -0.05;
+    double now = wl_now_ms();
     if ((!s->full || s->tab == 0) && s->hov_sink_sl) {
         s->sink_vol = fmax(0.0, fmin(1.5, s->sink_vol + delta)); s->sink_muted = false;
-        set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol);
+        sync_default_sink_vol_cache(s, s->sink_vol, false);
+        s->last_user_vol_ms = now;
+        if (now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+        else { s->sink_vol_dirty = true; card->tick_ms = 55; }
     } else if (s->full && s->tab == 0 && s->hov_src_sl) {
         s->src_vol = fmax(0.0, fmin(1.5, s->src_vol + delta)); s->src_muted = false;
-        set_wpctl_vol("@DEFAULT_AUDIO_SOURCE@", s->src_vol);
+        sync_default_src_vol_cache(s, s->src_vol, false);
+        s->last_user_vol_ms = now;
+        if (now - s->last_cmd_ms >= 55.0) { s->src_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SOURCE@", s->src_vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+        else { s->src_vol_dirty = true; card->tick_ms = 55; }
     } else if (s->full && s->tab == 1 && s->hov_app_sl >= 0 && s->hov_app_sl < s->napps) {
         AppStream *a = &s->apps[s->hov_app_sl];
         a->vol = fmax(0.0, fmin(1.5, a->vol + delta)); a->muted = false;
-        set_app_vol(a, a->vol);
+        s->last_user_vol_ms = now;
+        if (now - s->last_cmd_ms >= 55.0) { s->app_vol_dirty = -1; set_app_vol(a, a->vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+        else { s->app_vol_dirty = s->hov_app_sl; card->tick_ms = 55; }
     } else if (s->max_scroll > 0.5) {
         s->scroll_y = fmax(0.0, fmin(s->max_scroll, s->scroll_y + dy * 2.5));
     } else {
         s->sink_vol = fmax(0.0, fmin(1.5, s->sink_vol + delta)); s->sink_muted = false;
-        set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol);
+        sync_default_sink_vol_cache(s, s->sink_vol, false);
+        s->last_user_vol_ms = now;
+        if (now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+        else { s->sink_vol_dirty = true; card->tick_ms = 55; }
     }
     wl_card_redraw(card);
 }
@@ -1860,7 +1965,10 @@ static void cb_key(WlCard *card, xkb_keysym_t sym, const char *utf8, bool ctrl, 
         case XKB_KEY_e: open_eq(card); return;
         case XKB_KEY_m: {
             char *av[] = { "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle", NULL };
-            run_bg(av); s->sink_muted = !s->sink_muted; wl_card_redraw(card); return;
+            run_wait(av); s->sink_muted = !s->sink_muted;
+            sync_default_sink_vol_cache(s, s->sink_vol, s->sink_muted);
+            s->last_user_vol_ms = wl_now_ms();
+            wl_card_redraw(card); return;
         }
         case XKB_KEY_Down: case XKB_KEY_j:
             if (tot > 0) { s->kb_idx = (s->kb_idx + 1) % tot; s->hov_sink = -1; s->hov_src = -1; wl_card_redraw(card); }
@@ -1872,12 +1980,24 @@ static void cb_key(WlCard *card, xkb_keysym_t sym, const char *utf8, bool ctrl, 
             if (s->kb_idx >= 0 && s->kb_idx < s->nsinks) activate_sink_current(card, s, s->kb_idx);
             else if (s->full && s->tab == 0 && s->kb_idx >= s->nsinks && s->kb_idx < tot) activate_source_current(card, s, s->kb_idx - s->nsinks);
             return;
-        case XKB_KEY_Left: case XKB_KEY_minus:
+        case XKB_KEY_Left: case XKB_KEY_minus: {
+            double now = wl_now_ms();
             s->sink_vol = fmax(0.0, s->sink_vol - 0.05); s->sink_muted = false;
-            set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol); wl_card_redraw(card); return;
-        case XKB_KEY_Right: case XKB_KEY_plus: case XKB_KEY_equal:
+            sync_default_sink_vol_cache(s, s->sink_vol, false);
+            s->last_user_vol_ms = now;
+            if (now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+            else { s->sink_vol_dirty = true; card->tick_ms = 55; }
+            wl_card_redraw(card); return;
+        }
+        case XKB_KEY_Right: case XKB_KEY_plus: case XKB_KEY_equal: {
+            double now = wl_now_ms();
             s->sink_vol = fmin(1.5, s->sink_vol + 0.05); s->sink_muted = false;
-            set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol); wl_card_redraw(card); return;
+            sync_default_sink_vol_cache(s, s->sink_vol, false);
+            s->last_user_vol_ms = now;
+            if (now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+            else { s->sink_vol_dirty = true; card->tick_ms = 55; }
+            wl_card_redraw(card); return;
+        }
         default: break;
     }
 }
@@ -1899,8 +2019,8 @@ int main(int argc, char **argv) {
     s.kb_idx = -1;
     s.hov_tab = -1;
     s.dd_target = -1; s.dd_hov = -1;
-    s.hov_sink = -1; s.hov_sink_mu_i = -1; s.hov_sink_def_i = -1;
-    s.hov_src = -1; s.hov_src_mu_i = -1; s.hov_src_def_i = -1;
+    s.hov_sink = -1; s.hov_sink_mu_i = -1;
+    s.hov_src = -1; s.hov_src_mu_i = -1;
     s.hov_app_sl = -1; s.hov_app_mu = -1; s.hov_app_rt = -1;
     s.hov_rec_mu = -1; s.hov_card = -1; s.hov_media_idx = -1;
 

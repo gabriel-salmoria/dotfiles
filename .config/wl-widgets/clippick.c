@@ -326,7 +326,7 @@ static void cb_before_loop(WlCard *card, void *ud) {
     ClipState *s = (ClipState *)ud;
     load_history(card, s);
     rebuild_filter(s);
-    s->list_y = PAD_TOP + HDR_H + 8.0;
+    s->list_y = PAD_TOP + HDR_H + 14.0;
     s->list_h = CARD_H - s->list_y - PAD_BOT;
     wl_card_set_size(card, CARD_W, CARD_H);
 }
@@ -375,6 +375,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     char cnt[24];
     snprintf(cnt, sizeof(cnt), "%d/%d", s->fcount, s->count);
     wl_draw_text(card, cr, cnt, s->clear_x - 8.0, hy, 11.0, false, t->muted, WL_ALIGN_RIGHT);
+    wl_draw_divider(card, cr, 0, s->list_y - 7.0, 0);
 
     /* Compute total height */
     double total_h = 0.0;
@@ -384,6 +385,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     s->max_scroll = (total_h > s->list_h) ? (total_h - s->list_h) : 0.0;
     if (s->scroll_y > s->max_scroll) s->scroll_y = s->max_scroll;
     if (s->scroll_y < 0.0) s->scroll_y = 0.0;
+    double row_w = (s->max_scroll > 0.5) ? (w - 8.0) : w;
 
     cairo_save(cr);
     cairo_rectangle(cr, x - 2.0, s->list_y - 2.0, w + 4.0, s->list_h + 4.0);
@@ -403,7 +405,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
 
         if (y + rh >= s->list_y - 4.0 && y <= s->list_y + s->list_h + 4.0) {
             bool hot = (s->hov == i || s->sel == i);
-            wl_draw_row_bg(card, cr, x, y, w, rh, hot);
+            wl_draw_row_bg(card, cr, x, y, row_w, rh, hot);
             double cy = y + rh * 0.5;
 
             if (it->is_img) {
@@ -434,22 +436,32 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
                 cairo_set_line_width(cr, 1.0);
                 cairo_stroke(cr);
 
-                wl_draw_text_ellipsis(card, cr, it->label, tx + THUMB_W + 12.0, cy,
-                                      w - THUMB_W - 76.0, 11.5, hot, hot ? t->fg_bright : t->fg);
+                const char *meta = strstr(it->label, "· ");
+                if (meta) {
+                    const char *detail = meta + strlen("· ");
+                    while (*detail == ' ') detail++;
+                    wl_draw_text(card, cr, "Image", tx + THUMB_W + 12.0, cy - 8.0, 12.0, hot,
+                                 hot ? t->fg_bright : t->fg, WL_ALIGN_LEFT);
+                    wl_draw_text_ellipsis(card, cr, detail, tx + THUMB_W + 12.0, cy + 9.0,
+                                          row_w - THUMB_W - 76.0, 10.5, false, t->muted);
+                } else {
+                    wl_draw_text_ellipsis(card, cr, it->label, tx + THUMB_W + 12.0, cy,
+                                          row_w - THUMB_W - 76.0, 11.5, hot, hot ? t->fg_bright : t->fg);
+                }
             } else {
                 wl_draw_text_ellipsis(card, cr, it->label, x + 12.0, cy,
-                                      w - 64.0, 12.0, false, hot ? t->fg_bright : t->fg);
+                                      row_w - 64.0, 12.0, false, hot ? t->fg_bright : t->fg);
             }
 
             /* 2-step delete button on hover */
             if (s->confirm_del == i) {
                 double dw = 56.0, dh = 22.0;
-                wl_rounded_rect(cr, x + w - dw - 6.0, cy - dh * 0.5, dw, dh, 5.0);
+                wl_rounded_rect(cr, x + row_w - dw - 6.0, cy - dh * 0.5, dw, dh, 5.0);
                 wl_set_color(cr, t->accent);
                 cairo_fill(cr);
-                wl_draw_text(card, cr, "del?", x + w - dw * 0.5 - 6.0, cy, 10.5, true, t->accent_fg, WL_ALIGN_CENTER);
+                wl_draw_text(card, cr, "del?", x + row_w - dw * 0.5 - 6.0, cy, 10.5, true, t->accent_fg, WL_ALIGN_CENTER);
             } else if (s->hov == i) {
-                wl_draw_icon(card, cr, "󰅖", x + w - 16.0, cy, 13.0, false,
+                wl_draw_icon(card, cr, "󰅖", x + row_w - 16.0, cy, 13.0, false,
                              (s->hov_del == i) ? t->accent : t->muted);
             }
         }

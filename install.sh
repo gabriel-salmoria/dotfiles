@@ -686,6 +686,8 @@ build_wl_widgets() {
   # shellcheck disable=SC2086
   gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/wallpick"  "$dir/wallpick.c"  "$bdir"/*.c $common_flags $(pkg-config --cflags --libs libjpeg) -lm -lpthread
   # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/apppick"   "$dir/apppick.c"   "$bdir"/*.c $common_flags $(pkg-config --cflags --libs libjpeg) -lm -lpthread
+  # shellcheck disable=SC2086
   gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/calpick"   "$dir/calpick.c"   "$bdir"/*.c $common_flags -lm
   # shellcheck disable=SC2086
   gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/audiopick" "$dir/audiopick.c" "$bdir"/*.c $common_flags -lm

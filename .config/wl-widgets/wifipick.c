@@ -542,13 +542,13 @@ static void draw_input_field(WlCard *card, cairo_t *cr, WifiState *s, int fidx,
     s->field_y[fidx] = y;
 
     wl_rounded_rect(cr, x + 0.5, y + 0.5, w - 1.0, 32.0, t->inner_radius);
-    wl_set_color(cr, t->surface);
+    wl_set_color(cr, t->bg);
     cairo_fill_preserve(cr);
-    wl_set_color(cr, focused ? t->accent : t->border);
+    wl_set_color(cr, focused ? t->fg : t->border);
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
 
-    wl_draw_icon(card, cr, "❯", x + 13.0, y + 16.0, 11.5, true, focused ? t->accent : t->muted);
+    wl_draw_icon(card, cr, "❯", x + 13.0, y + 16.0, 11.5, true, focused ? t->fg_bright : t->muted);
 
     char shown[192];
     if (s->flen[fidx] == 0) {
@@ -578,7 +578,7 @@ static void draw_input_field(WlCard *card, cairo_t *cr, WifiState *s, int fidx,
 
     if (focused) {
         double cx = x + 24.0 + (adv > max_tw ? max_tw : adv) + 1.5;
-        wl_set_color(cr, t->accent);
+        wl_set_color(cr, t->fg_bright);
         cairo_rectangle(cr, floor(cx), floor(y + 9.0), 1.5, 14.0);
         cairo_fill(cr);
     }
@@ -613,11 +613,14 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
 
     s->scan_x = s->mode_x - BTN_SZ - 2.0; s->scan_y = hy - BTN_SZ * 0.5;
     if (s->powered && s->prompt == PROMPT_NONE) {
-        wl_draw_icon_btn(card, cr, "󰑐", s->scan_x, s->scan_y, BTN_SZ, 13.5, s->hov_scan, s->scanning);
+        wl_draw_icon_btn(card, cr, "󰑐", s->scan_x, s->scan_y, BTN_SZ, 13.5, s->hov_scan, false);
+        if (s->scanning && !s->hov_scan) {
+            wl_draw_icon(card, cr, "󰑐", s->scan_x + BTN_SZ * 0.5, s->scan_y + BTN_SZ * 0.5, 13.5, false, t->fg_bright);
+        }
     }
 
     cairo_save(cr);
-    cairo_rectangle(cr, x - 2.0, s->body_y - 2.0, w + 4.0, s->body_h + 4.0);
+    cairo_rectangle(cr, 1.0, s->body_y - 2.0, card->card_w - 2.0, s->body_h + 4.0);
     cairo_clip(cr);
 
     double y = s->body_y - s->scroll_y;

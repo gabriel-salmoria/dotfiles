@@ -23,6 +23,8 @@
 #define MAX_CARD_H 480.0
 #define MAX_PROFS  48
 
+#define PING_FADE_MS 180.0
+
 typedef struct {
     char name[32];
     char cc[8];
@@ -30,6 +32,7 @@ typedef struct {
     char endpoint[64];
     bool active;
     int ping_ms; /* 0 = pending, >0 = measured ms, -1 = timeout/unreachable */
+    double ping_arrived_ms; /* timestamp when ping_ms arrived for smooth per-row fade-in */
 } VpnProf;
 
 typedef struct {
@@ -37,6 +40,7 @@ typedef struct {
     int nprof;
     bool connected;
     char active_name[32];
+    double best_arrived_ms;
 
     pthread_mutex_t mu;
     bool probing;
@@ -192,30 +196,36 @@ static void *ping_worker(void *arg) {
     snprintf(cmd, sizeof(cmd), "%s ping 2>/dev/null", wg_switch_bin());
     FILE *fp = popen(cmd, "r");
 
-    char names[MAX_PROFS][32];
-    int vals[MAX_PROFS];
-    int n = 0;
     if (fp) {
         char line[128];
-        while (fgets(line, sizeof(line), fp) && n < MAX_PROFS) {
+        while (fgets(line, sizeof(line), fp)) {
             line[strcspn(line, "\r\n")] = '\0';
             char *tab = strchr(line, '\t');
             if (!tab) continue;
             *tab++ = '\0';
-            snprintf(names[n], sizeof(names[n]), "%.31s", line);
-            vals[n] = atoi(tab);
-            n++;
+            int ms = atoi(tab);
+
+            pthread_mutex_lock(&s->mu);
+            bool found = false;
+            for (int i = 0; i < s->nping; i++) {
+                if (strcmp(s->ping_names[i], line) == 0) {
+                    s->ping_results[i] = ms;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && s->nping < MAX_PROFS) {
+                snprintf(s->ping_names[s->nping], sizeof(s->ping_names[0]), "%.31s", line);
+                s->ping_results[s->nping] = ms;
+                s->nping++;
+            }
+            s->dirty_ping = true;
+            pthread_mutex_unlock(&s->mu);
         }
         pclose(fp);
     }
 
     pthread_mutex_lock(&s->mu);
-    s->nping = n;
-    for (int i = 0; i < n; i++) {
-        memcpy(s->ping_names[i], names[i], sizeof(s->ping_names[i]));
-        s->ping_names[i][sizeof(s->ping_names[i]) - 1] = '\0';
-        s->ping_results[i] = vals[i];
-    }
     s->probing = false;
     s->dirty_ping = true;
     pthread_mutex_unlock(&s->mu);
@@ -227,9 +237,16 @@ static void start_ping(WlCard *card, VpnState *s) {
     pthread_mutex_lock(&s->mu);
     if (s->probing) { pthread_mutex_unlock(&s->mu); return; }
     s->probing = true;
+    s->nping = 0;
     pthread_mutex_unlock(&s->mu);
 
-    card->tick_ms = 200;
+    for (int i = 0; i < s->nprof; i++) {
+        s->profs[i].ping_ms = 0;
+        s->profs[i].ping_arrived_ms = 0.0;
+    }
+    s->best_arrived_ms = 0.0;
+
+    card->tick_ms = 16;
     pthread_t tid;
     if (pthread_create(&tid, NULL, ping_worker, s) == 0) pthread_detach(tid);
     else {
@@ -352,6 +369,12 @@ static void cb_tick(WlCard *card, void *ud) {
         for (int i = 0; i < s->nping; i++) {
             for (int j = 0; j < s->nprof; j++) {
                 if (strcmp(s->profs[j].name, s->ping_names[i]) == 0) {
+                    if (s->profs[j].ping_ms == 0 && s->ping_results[i] != 0) {
+                        s->profs[j].ping_arrived_ms = now;
+                        if (s->ping_results[i] > 0 && s->best_arrived_ms <= 0.0) {
+                            s->best_arrived_ms = now;
+                        }
+                    }
                     s->profs[j].ping_ms = s->ping_results[i];
                     break;
                 }
@@ -367,16 +390,36 @@ static void cb_tick(WlCard *card, void *ud) {
     has_err = (s->err_target[0] != '\0');
     pthread_mutex_unlock(&s->mu);
 
+    bool fading = false;
+    if (s->best_arrived_ms > 0.0 && (now - s->best_arrived_ms) < PING_FADE_MS) fading = true;
+    for (int i = 0; i < s->nprof; i++) {
+        if (s->profs[i].ping_arrived_ms > 0.0 && (now - s->profs[i].ping_arrived_ms) < PING_FADE_MS) {
+            fading = true;
+            break;
+        }
+    }
+
     if (d_list) {
         vpn_refresh_list(s);
         sync_size(card, s);
         wl_card_redraw(card);
-    } else if (d_ping) {
+    } else if (d_ping || fading) {
         wl_card_redraw(card);
     }
 
-    if (!busy && !probing && !has_err) card->tick_ms = 0;
-    else card->tick_ms = 200;
+    if (fading) card->tick_ms = 16;
+    else if (probing) card->tick_ms = 30;
+    else if (busy || has_err) card->tick_ms = 160;
+    else card->tick_ms = 0;
+}
+
+static double ping_fade_alpha(double now, double arrived_ms) {
+    if (arrived_ms <= 0.0) return 1.0;
+    double u = (now - arrived_ms) / PING_FADE_MS;
+    if (u <= 0.0) return 0.0;
+    if (u >= 1.0) return 1.0;
+    double inv = 1.0 - u;
+    return 1.0 - inv * inv; /* smooth ease-out */
 }
 
 static int best_ping_ms(const VpnState *s) {
@@ -414,13 +457,16 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
 
         s->ref_x = s->sw_x - BTN_SZ - 8.0;
         s->ref_y = hy - BTN_SZ * 0.5;
-        wl_draw_icon_btn(card, cr, "󰑐", s->ref_x, s->ref_y, BTN_SZ, 13.5, s->hov_ref, probing);
+        wl_draw_icon_btn(card, cr, "󰑐", s->ref_x, s->ref_y, BTN_SZ, 13.5, s->hov_ref, false);
+        if (probing && !s->hov_ref) {
+            wl_draw_icon(card, cr, "󰑐", s->ref_x + BTN_SZ * 0.5, s->ref_y + BTN_SZ * 0.5, 13.5, false, t->fg_bright);
+        }
     } else {
         s->sw_x = s->sw_y = s->ref_x = s->ref_y = -1e6;
     }
 
     cairo_save(cr);
-    cairo_rectangle(cr, x - 2.0, s->body_y - 2.0, w + 4.0, s->body_h + 4.0);
+    cairo_rectangle(cr, 1.0, s->body_y - 2.0, card->card_w - 2.0, s->body_h + 4.0);
     cairo_clip(cr);
 
     double y = s->body_y - s->scroll_y;
@@ -438,18 +484,19 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
         wl_draw_icon(card, cr, "󱐋", x + 13.0, fcy, 13.0, false, fhot ? t->fg_bright : t->muted);
         wl_draw_text(card, cr, "Fastest", x + 28.0, fcy, 12.0, true, fhot ? t->fg_bright : t->fg, WL_ALIGN_LEFT);
 
+        double now_draw = wl_now_ms();
         if (busy && strcmp(btgt, "__fastest__") == 0) {
             wl_draw_text(card, cr, blbl, x + w - 10.0, fcy, 10.5, false, t->muted, WL_ALIGN_RIGHT);
         } else if (etgt[0] && strcmp(etgt, "__fastest__") == 0) {
             wl_draw_text(card, cr, elbl, x + w - 10.0, fcy, 10.5, false, t->warn, WL_ALIGN_RIGHT);
-        } else if (probing) {
-            wl_draw_text(card, cr, "probing…", x + w - 10.0, fcy, 10.5, false, t->muted, WL_ALIGN_RIGHT);
         } else {
             int bms = best_ping_ms(s);
             if (bms > 0) {
                 char mbuf[24];
                 snprintf(mbuf, sizeof(mbuf), "%d ms", bms);
-                wl_draw_text(card, cr, mbuf, x + w - 10.0, fcy, 10.5, false, t->muted, WL_ALIGN_RIGHT);
+                WlColor mc = t->muted;
+                mc.a *= ping_fade_alpha(now_draw, s->best_arrived_ms);
+                wl_draw_text(card, cr, mbuf, x + w - 10.0, fcy, 10.5, false, mc, WL_ALIGN_RIGHT);
             }
         }
         y += ROW_H + 2.0;
@@ -484,10 +531,13 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
             } else if (p->ping_ms > 0) {
                 char mbuf[24];
                 snprintf(mbuf, sizeof(mbuf), "%d ms", p->ping_ms);
-                wl_draw_text(card, cr, mbuf, x + w - 10.0, cy, 10.5, false,
-                             p->active ? t->fg : t->muted, WL_ALIGN_RIGHT);
+                WlColor mc = p->active ? t->fg : t->muted;
+                mc.a *= ping_fade_alpha(now_draw, p->ping_arrived_ms);
+                wl_draw_text(card, cr, mbuf, x + w - 10.0, cy, 10.5, false, mc, WL_ALIGN_RIGHT);
             } else if (p->ping_ms < 0) {
-                wl_draw_text(card, cr, "—", x + w - 10.0, cy, 10.5, false, t->muted, WL_ALIGN_RIGHT);
+                WlColor mc = t->muted;
+                mc.a *= ping_fade_alpha(now_draw, p->ping_arrived_ms);
+                wl_draw_text(card, cr, "—", x + w - 10.0, cy, 10.5, false, mc, WL_ALIGN_RIGHT);
             }
             y += ROW_H + 2.0;
         }

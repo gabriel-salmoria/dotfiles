@@ -130,8 +130,7 @@ window#waybar {
 }
 
 #custom-status.dnd,
-#custom-status.inhibit,
-#custom-status.layout {
+#custom-status.inhibit {
   color: @fg-dim;
 }
 

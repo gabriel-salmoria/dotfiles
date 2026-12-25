@@ -116,7 +116,7 @@ case "${1:-auto}" in
         gov="powersave"
         [ -r "$GOV_FILE" ] && read -r gov < "$GOV_FILE" || true
         if [ "$gov" = "performance" ]; then
-            command -v notify-send >/dev/null 2>&1 && notify-send -t 1500 "Power" "Performance locked by GameMode" || true
+            command -v notify-send >/dev/null 2>&1 && notify-send -a Power -i battery -t 1500 "Power" "Performance locked by GameMode" || true
             signal_waybar
             exit 0
         fi
@@ -133,7 +133,7 @@ case "${1:-auto}" in
         gov="powersave"
         [ -r "$GOV_FILE" ] && read -r gov < "$GOV_FILE" || true
         if [ "$gov" = "performance" ]; then
-            command -v notify-send >/dev/null 2>&1 && notify-send -t 1500 "Power" "Performance locked by GameMode" || true
+            command -v notify-send >/dev/null 2>&1 && notify-send -a Power -i battery -t 1500 "Power" "Performance locked by GameMode" || true
             exit 0
         fi
         exec /home/gabs/.local/bin/syspick --power --center

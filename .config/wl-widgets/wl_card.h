@@ -123,6 +123,8 @@ struct WlCard {
     const char *app_name;
     const char *mode_tag;   /* e.g. "compact", "full", "power" for smart single-popover toggle */
     WlAnchorMode anchor;
+    WlAnchorMode last_rendered_anchor;
+    bool has_rendered;
     double top_offset;      /* logical px from top edge (default 36.0 — 4px under bar, above window) */
     double right_offset;    /* logical px edge margin (default 6.0) */
     bool has_cursor_anchor;
@@ -482,13 +484,12 @@ static inline void wl_draw_text_ellipsis(WlCard *card, cairo_t *cr, const char *
 }
 
 static inline void wl_draw_divider(WlCard *card, cairo_t *cr, double x, double y, double w) {
-    WlColor d = card->theme.border;
-    d.a = 0.7;
-    wl_set_color(cr, d);
+    (void)x; (void)w;
+    wl_set_color(cr, card->theme.border);
     cairo_set_line_width(cr, 1.0);
     double py = floor(y) + 0.5;
-    cairo_move_to(cr, floor(x), py);
-    cairo_line_to(cr, floor(x + w), py);
+    cairo_move_to(cr, 1.0, py);
+    cairo_line_to(cr, card->card_w - 1.0, py);
     cairo_stroke(cr);
 }
 
@@ -927,8 +928,55 @@ static inline void wl_card_query_mango_cursor(WlCard *card) {
 
 /* ---------- Frame render ---------- */
 
+static void wl_card_layer_cfg(void *data, struct zwlr_layer_surface_v1 *ls,
+                              uint32_t serial, uint32_t w, uint32_t h);
+static void wl_card_layer_closed(void *data, struct zwlr_layer_surface_v1 *ls);
+static const struct zwlr_layer_surface_v1_listener wl_card_layer_listener;
+static const struct wp_fractional_scale_v1_listener wl_card_frac_listener;
+
+static inline void wl_card_recreate_surface(WlCard *c) {
+    if (!c->compositor || !c->layer_shell) return;
+    if (c->frac_scale) { wp_fractional_scale_v1_destroy(c->frac_scale); c->frac_scale = NULL; }
+    if (c->viewport) { wp_viewport_destroy(c->viewport); c->viewport = NULL; }
+    if (c->layer_surface) { zwlr_layer_surface_v1_destroy(c->layer_surface); c->layer_surface = NULL; }
+    if (c->surface) { wl_surface_destroy(c->surface); c->surface = NULL; }
+    c->configured = false;
+    c->bar_passthrough_applied = false;
+    c->bufs[0].busy = false;
+    c->bufs[1].busy = false;
+
+    c->surface = wl_compositor_create_surface(c->compositor);
+    if (c->viewporter) {
+        c->viewport = wp_viewporter_get_viewport(c->viewporter, c->surface);
+    }
+    if (c->frac_mgr) {
+        c->frac_scale = wp_fractional_scale_manager_v1_get_fractional_scale(c->frac_mgr, c->surface);
+        wp_fractional_scale_v1_add_listener(c->frac_scale, &wl_card_frac_listener, c);
+    }
+    c->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+        c->layer_shell, c->surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, c->app_name);
+    zwlr_layer_surface_v1_set_anchor(c->layer_surface,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_exclusive_zone(c->layer_surface, -1);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(
+        c->layer_surface,
+        c->passive_osd ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE
+                       : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+    zwlr_layer_surface_v1_add_listener(c->layer_surface, &wl_card_layer_listener, c);
+    wl_surface_commit(c->surface);
+    wl_display_flush(c->display);
+}
+
 static inline void wl_card_render_frame(WlCard *card) {
     if (!card->configured || card->logical_w <= 0 || card->logical_h <= 0) return;
+    if (card->has_rendered && card->anchor != card->last_rendered_anchor) {
+        card->last_rendered_anchor = card->anchor;
+        wl_card_recreate_surface(card);
+        return;
+    }
     wl_card_compute_pos(card);
 
     if (!card->bar_passthrough_applied) {
@@ -989,6 +1037,8 @@ static inline void wl_card_render_frame(WlCard *card) {
     wl_surface_damage_buffer(card->surface, 0, 0, pw, ph);
     b->busy = true;
     wl_surface_commit(card->surface);
+    card->has_rendered = true;
+    card->last_rendered_anchor = card->anchor;
     card->needs_redraw = false;
 
     if (card->bench_mode) {
@@ -1005,6 +1055,7 @@ static inline void wl_card_render_frame(WlCard *card) {
 static void wl_card_layer_cfg(void *data, struct zwlr_layer_surface_v1 *ls,
                               uint32_t serial, uint32_t w, uint32_t h) {
     WlCard *c = (WlCard *)data;
+    if (ls != c->layer_surface) return;
     zwlr_layer_surface_v1_ack_configure(ls, serial);
     c->logical_w = (int)w;
     c->logical_h = (int)h;
@@ -1014,7 +1065,8 @@ static void wl_card_layer_cfg(void *data, struct zwlr_layer_surface_v1 *ls,
 }
 
 static void wl_card_layer_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
-    (void)data; (void)ls;
+    WlCard *c = (WlCard *)data;
+    if (ls != c->layer_surface) return;
     wl_card_running = 0;
 }
 

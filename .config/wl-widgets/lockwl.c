@@ -464,9 +464,10 @@ static void *auth_worker(void *arg) {
     AuthReq *req = (AuthReq *)arg;
     struct pam_conv conv = { .conv = pam_conv_cb, .appdata_ptr = req->pass };
     pam_handle_t *pamh = NULL;
-    int rc = pam_start("login", req->app->username, &conv, &pamh);
+    const char *svc = (access("/etc/pam.d/swaylock", R_OK) == 0) ? "swaylock" : "login";
+    int rc = pam_start(svc, req->app->username, &conv, &pamh);
     if (rc == PAM_SUCCESS) rc = pam_authenticate(pamh, 0);
-    if (rc == PAM_SUCCESS) rc = pam_acct_mgmt(pamh, 0);
+    if (rc == PAM_SUCCESS) pam_setcred(pamh, PAM_REFRESH_CRED);
     if (pamh) pam_end(pamh, rc);
     explicit_bzero(req->pass, sizeof(req->pass));
 
@@ -693,17 +694,16 @@ static void draw_media_strip(LockApp *a, cairo_t *cr, double x, double y, double
     a->m_prev_x = a->m_play_x - BTN_SZ - 2.0;
     a->m_btn_y  = cy - BTN_SZ * 0.5;
 
-    draw_icon_btn(a, cr, "󰴪", a->m_prev_x, a->m_btn_y, a->hov_media == 1, false);
+    draw_icon_btn(a, cr, "󰒮", a->m_prev_x, a->m_btn_y, a->hov_media == 1, false);
     draw_icon_btn(a, cr, playing ? "󰏤" : "󰐊", a->m_play_x, a->m_btn_y, a->hov_media == 2, playing);
-    draw_icon_btn(a, cr, "󰵱", a->m_next_x, a->m_btn_y, a->hov_media == 3, false);
+    draw_icon_btn(a, cr, "󰒭", a->m_next_x, a->m_btn_y, a->hov_media == 3, false);
 
     double tx = x + pad + 4.0;
     if (playing) {
-        draw_dot(cr, tx + 4.0, cy, 3.0, t->fg_bright);
+        draw_dot(cr, tx + 4.0, cy, 2.7, t->accent);
         tx += 14.0;
     } else {
-        draw_icon(a, cr, "󰎈", tx + 5.0, cy, 11.5, t->muted);
-        tx += 16.0;
+        tx += 2.0;
     }
     char mtxt[224];
     if (a->media.artist[0]) snprintf(mtxt, sizeof(mtxt), "%s — %s", a->media.title, a->media.artist);
@@ -989,14 +989,20 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     if (!a->media.valid || a->hov_media <= 0) return;
     if (btn != BTN_LEFT && btn != BTN_RIGHT) return;
     if (a->hov_media == 1) {
-        if (btn == BTN_RIGHT) { char *av[] = { "playerctl", "-p", a->media.instance, "previous", NULL }; run_bg(av); }
-        else { char *av[] = { "playerctl", "-p", a->media.instance, "position", "10-", NULL }; run_bg(av); }
+        if (btn == BTN_RIGHT) { char *av[] = { "playerctl", "-p", a->media.instance, "position", "10-", NULL }; run_bg(av); }
+        else {
+            const char *sc = "if busctl --user get-property \"org.mpris.MediaPlayer2.$1\" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player CanGoPrevious 2>/dev/null | grep -q true; then playerctl -p \"$1\" previous; else playerctl -p \"$1\" position 10-; fi";
+            char *av[] = { "sh", "-c", (char *)sc, "sh", a->media.instance, NULL }; run_bg(av);
+        }
     } else if (a->hov_media == 2 && btn == BTN_LEFT) {
         char *av[] = { "playerctl", "-p", a->media.instance, "play-pause", NULL }; run_bg(av);
         snprintf(a->media.status, sizeof(a->media.status), "%s", strcmp(a->media.status, "Playing") == 0 ? "Paused" : "Playing");
     } else if (a->hov_media == 3) {
-        if (btn == BTN_RIGHT) { char *av[] = { "playerctl", "-p", a->media.instance, "next", NULL }; run_bg(av); }
-        else { char *av[] = { "playerctl", "-p", a->media.instance, "position", "10+", NULL }; run_bg(av); }
+        if (btn == BTN_RIGHT) { char *av[] = { "playerctl", "-p", a->media.instance, "position", "10+", NULL }; run_bg(av); }
+        else {
+            const char *sc = "if busctl --user get-property \"org.mpris.MediaPlayer2.$1\" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player CanGoNext 2>/dev/null | grep -q true; then playerctl -p \"$1\" next; else playerctl -p \"$1\" position 10+; fi";
+            char *av[] = { "sh", "-c", (char *)sc, "sh", a->media.instance, NULL }; run_bg(av);
+        }
     }
     a->last_status_ms = now_ms() - 1650.0; /* refresh metadata shortly */
     a->needs_redraw = true;
@@ -1162,11 +1168,13 @@ static void attach_output_surface(LockOut *o) {
         zwlr_layer_surface_v1_set_exclusive_zone(o->layer_surf, -1);
         zwlr_layer_surface_v1_set_keyboard_interactivity(o->layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
         zwlr_layer_surface_v1_add_listener(o->layer_surf, &layer_surf_ls, o);
+        /* Layer-shell requires an initial empty commit to trigger configure;
+         * ext-session-lock-v1 FORBIDS committing before first ack_configure + non-null buffer. */
+        wl_surface_commit(o->surface);
     } else if (a->lock) {
         o->lock_surf = ext_session_lock_v1_get_lock_surface(a->lock, o->surface, o->wl_out);
         ext_session_lock_surface_v1_add_listener(o->lock_surf, &lock_surf_ls, o);
     }
-    wl_surface_commit(o->surface);
 }
 
 static void lock_locked(void *d, struct ext_session_lock_v1 *l) {
