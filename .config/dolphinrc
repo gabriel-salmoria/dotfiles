@@ -3,31 +3,30 @@ MenuBar=Disabled
 [$Version]
 update_info=dolphin_detailsmodesettings.upd:rename-leading-padding
 
+[FoldersPanel]
+HiddenFilesShown=true
+
 [General]
 ShowSelectionToggle=false
 ShowStatusBar=false
 Version=202
 
 [IconsMode]
-MaximumTextLines=1
-PreviewSize=112
+MaximumTextLines=0
+PreviewSize=128
 
 [InformationPanel]
 dateFormat=ShortFormat
 
 [KFileDialog Settings]
 Places Icons Auto-resize=false
-Places Icons Static Size=16
+Places Icons Static Size=22
 
 [MainWindow]
 MenuBar=Disabled
 
 [MainWindow][Toolbar mainToolBar]
-IconSize=16
 ToolButtonStyle=IconOnly
-
-[PlacesPanel]
-IconSize=16
 
 [PreviewSettings]
 Plugins=appimagethumbnail,audiothumbnail,comicbookthumbnail,cursorthumbnail,djvuthumbnail,ebookthumbnail,exrthumbnail,imagethumbnail,jpegthumbnail,kraorathumbnail,windowsexethumbnail,windowsimagethumbnail,opendocumentthumbnail,svgthumbnail,ffmpegthumbs

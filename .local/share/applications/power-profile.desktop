@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Power Profile
+Comment=Switch CPU power profile
+Exec=/home/gabs/.local/bin/syspick --power --center
+Icon=battery
+Categories=Settings;System;
+Keywords=power;battery;performance;saver;balanced;cpu;epp;

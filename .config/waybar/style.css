@@ -1,12 +1,13 @@
-/* Monochrome AMOLED dark palette (matches foot & mango borders) */
-@define-color bg        #0f110d;
-@define-color surface   #1a1a1a;
-@define-color border    #2a2a2a;
-@define-color fg        #d6d6d6;
-@define-color fg-bright #fcfcfc;
-@define-color muted     #636363;
-@define-color warn      #e0af68;
-@define-color crit      #f7768e;
+/* Void Rose palette (synced with foot, mango, fuzzel, mako, gtk/qt) */
+@define-color bg        #09090b;
+@define-color surface   #141417;
+@define-color border    #27272a;
+@define-color fg        #e4e4e7;
+@define-color fg-bright #fafafa;
+@define-color fg-dim    #a1a1aa;
+@define-color muted     #71717a;
+@define-color warn      #fde68a;
+@define-color crit      #f472b6;
 
 * {
   font-family: "JetBrainsMono Nerd Font", monospace;
@@ -33,10 +34,9 @@ window#waybar {
 #tray,
 #backlight,
 #wireplumber,
-#custom-easyeffects,
 #network,
 #bluetooth,
-#battery,
+#battery-power,
 #custom-power {
   background-color: @bg;
   color: @fg;
@@ -76,6 +76,32 @@ window#waybar {
   color: @muted;
 }
 
+#battery-power #battery,
+#battery-power #custom-power-profile {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  margin: 0;
+}
+
+#battery-power #custom-power-profile {
+  padding-left: 6px;
+}
+
+#custom-power-profile.saver {
+  color: @fg-dim;
+}
+
+#custom-power-profile.balanced {
+  color: @fg;
+}
+
+#custom-power-profile.performance,
+#custom-power-profile.gamemode {
+  color: @crit;
+}
+
 #battery.warning {
   color: @warn;
 }
@@ -84,23 +110,25 @@ window#waybar {
   color: @crit;
 }
 
-#custom-easyeffects,
 #custom-power {
   padding: 2px 9px;
 }
 
-#custom-easyeffects:hover,
+#clock:hover,
+#backlight:hover,
 #custom-power:hover,
+*:hover > #custom-power,
 #wireplumber:hover,
 #network:hover,
-#bluetooth:hover {
+#bluetooth:hover,
+#battery-power:hover {
   color: @fg-bright;
   border-color: @fg;
 }
 
 tooltip {
   background-color: @bg;
-  border: 1px solid @fg;
+  border: 1px solid @border;
   border-radius: 8px;
   color: @fg-bright;
 }

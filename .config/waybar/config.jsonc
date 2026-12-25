@@ -17,10 +17,9 @@
     "tray",
     "backlight",
     "wireplumber",
-    "custom/easyeffects",
     "network",
     "bluetooth",
-    "battery",
+    "group/battery-power",
     "custom/power"
   ],
 
@@ -32,41 +31,40 @@
 
   "clock": {
     "format": "{:%a %d %b  %H:%M}",
-    "tooltip-format": "<tt><small>{calendar}</small></tt>"
+    "tooltip-format": "{:%A, %d %B %Y}\nClick: calendar\nRight-click: 3 months",
+    "on-click": "/home/gabs/.local/bin/calpick",
+    "on-click-right": "/home/gabs/.local/bin/calpick -3"
   },
 
   "backlight": {
     "format": "{icon} {percent}%",
     "format-icons": ["󰃞", "󰃟", "󰃠"],
+    "tooltip": true,
+    "tooltip-format": "Brightness {percent}%\nClick: slider\nScroll: adjust",
+    "on-click": "/home/gabs/.local/bin/syspick --brightness",
     "on-scroll-up": "brightnessctl set +5%",
-    "on-scroll-down": "brightnessctl set 5%-",
-    "tooltip": false
+    "on-scroll-down": "brightnessctl set 5%-"
   },
 
   "wireplumber": {
     "format": "{icon} {volume}%",
     "format-muted": "󰖁 muted",
     "format-icons": ["󰕿", "󰖀", "󰕾"],
-    "on-click": "pavucontrol",
+    "on-click": "/home/gabs/.local/bin/audiopick",
+    "on-click-right": "/home/gabs/.local/bin/audiopick --full",
     "on-click-middle": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
     "on-scroll-up": "wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+",
     "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-",
-    "tooltip-format": "{node_name} ({volume}%)\nLeft-click: audio mixer & devices\nMiddle-click: mute"
-  },
-
-  "custom/easyeffects": {
-    "format": "EQ",
-    "tooltip-format": "EasyEffects (left-click to open)",
-    "on-click": "easyeffects"
+    "tooltip-format": "{node_name} ({volume}%)\nClick: audio\nRight-click: mixer\nMiddle-click: mute"
   },
 
   "network": {
-    "format-wifi": "󰤨 {essid}",
+    "format-wifi": "󰤨  {essid}",
     "format-ethernet": "󰈀 {ifname}",
     "format-disconnected": "󰤭 off",
-    "tooltip-format": "{ifname}: {ipaddr}/{cidr}\nSignal: {signalStrength}%\nLeft-click: quick Wi-Fi (nmtui)\nRight-click: full editor",
-    "on-click": "foot --app-id=tui-float -e nmtui",
-    "on-click-right": "nm-connection-editor",
+    "tooltip-format": "{ifname}: {ipaddr}/{cidr}\nSignal: {signalStrength}%\nClick: networks\nRight-click: scan & manage",
+    "on-click": "/home/gabs/.local/bin/wifipick",
+    "on-click-right": "/home/gabs/.local/bin/wifipick --full",
     "max-length": 18
   },
 
@@ -75,10 +73,18 @@
     "format-connected": "󰂱 {device_alias}",
     "format-connected-battery": "󰂱 {device_alias} {device_battery_percentage}%",
     "format-off": "󰂲",
-    "tooltip-format": "{controller_alias}\n{num_connections} connected\nLeft-click: Bluetooth (bluetui)\nRight-click: toggle radio",
-    "on-click": "foot --app-id=tui-float -e bluetui",
-    "on-click-right": "rfkill toggle bluetooth",
+    "tooltip-format": "{controller_alias}\n{num_connections} connected\nClick: devices\nRight-click: scan & pair",
+    "on-click": "/home/gabs/.local/bin/btpick",
+    "on-click-right": "/home/gabs/.local/bin/btpick --full",
     "max-length": 18
+  },
+
+  "group/battery-power": {
+    "orientation": "horizontal",
+    "modules": [
+      "battery",
+      "custom/power-profile"
+    ]
   },
 
   "battery": {
@@ -86,11 +92,28 @@
       "warning": 25,
       "critical": 12
     },
+    "events": {
+      "on-discharging-warning": "notify-send -u normal -t 5000 'Battery low' '25% remaining'",
+      "on-discharging-critical": "notify-send -u critical -t 0 'Battery critical' '12% remaining — plug in'"
+    },
     "format": "{icon} {capacity}%",
     "format-charging": "󰂄 {capacity}%",
     "format-plugged": "󰚥 {capacity}%",
     "format-icons": ["󰁺", "󰁼", "󰁾", "󰂀", "󰁹"],
-    "tooltip-format": "{timeTo} ({power:.1f}W)"
+    "tooltip-format": "{timeTo} ({power:.1f}W)\nClick: power menu\nRight-click: cycle mode\nMiddle-click: auto",
+    "on-click": "/home/gabs/.local/bin/syspick --power",
+    "on-click-right": "/usr/local/bin/power-epp-sync cycle",
+    "on-click-middle": "/usr/local/bin/power-epp-sync auto"
+  },
+
+  "custom/power-profile": {
+    "exec": "/usr/local/bin/power-epp-sync status",
+    "return-type": "json",
+    "interval": "once",
+    "signal": 8,
+    "on-click": "/home/gabs/.local/bin/syspick --power",
+    "on-click-right": "/usr/local/bin/power-epp-sync cycle",
+    "on-click-middle": "/usr/local/bin/power-epp-sync auto"
   },
 
   "tray": {
@@ -99,8 +122,8 @@
   },
 
   "custom/power": {
-    "format": "⏻",
-    "tooltip-format": "System menu",
-    "on-click": "choice=$(printf 'Lock\\nSuspend\\nReboot\\nShutdown\\nDisplays' | fuzzel --dmenu -p 'System: '); case \"$choice\" in Lock) swaylock;; Suspend) systemctl suspend;; Reboot) systemctl reboot;; Shutdown) systemctl poweroff;; Displays) wdisplays;; esac"
+    "format": "󰐥",
+    "tooltip-format": "System",
+    "on-click": "/home/gabs/.local/bin/syspick"
   }
 }

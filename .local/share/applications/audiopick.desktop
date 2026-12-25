@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Audio Mixer
+Comment=Volume, outputs, microphone and app audio
+Exec=/home/gabs/.local/bin/audiopick --full
+Icon=audio-volume-high
+Categories=AudioVideo;Settings;
+Keywords=audio;volume;sound;mixer;mic;speakers;headphones;

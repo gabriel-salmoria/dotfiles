@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar
+Comment=3-month calendar popup
+Exec=/home/gabs/.local/bin/calpick -3
+Icon=office-calendar
+Categories=Utility;
+Keywords=calendar;date;month;cal;calpick;

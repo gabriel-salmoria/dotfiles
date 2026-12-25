@@ -1,13 +1,13 @@
 [StreamInputs]
-inputDevice=alsa_input.pci-0000_05_00.6.analog-stereo
+inputDevice=bluez_input.84:0F:2A:80:B3:63
 visiblePage=pluginsPage
 
 [StreamOutputs]
-outputDevice=alsa_output.pci-0000_05_00.1.hdmi-stereo
+outputDevice=bluez_output.84_0F_2A_80_B3_63.1
 plugins=equalizer#0
 visiblePage=pluginsPage
 visiblePlugin=equalizer#0
 
 [Window]
-height=1022
-width=1900
+height=820
+width=755

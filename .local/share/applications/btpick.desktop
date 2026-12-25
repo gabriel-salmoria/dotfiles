@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Bluetooth
+Comment=Connect and pair Bluetooth devices
+Exec=/home/gabs/.local/bin/btpick --full
+Icon=bluetooth
+Categories=Settings;Network;
+Keywords=bluetooth;bt;headphones;controller;pair;wireless;

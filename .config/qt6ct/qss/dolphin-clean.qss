@@ -1,0 +1,38 @@
+/* Hide dropdown arrows on toolbar buttons (Back, Forward, View Mode, etc.) */
+QToolBar QToolButton::menu-indicator {
+    image: none;
+    width: 0px;
+    height: 0px;
+}
+
+QToolBar QToolButton::menu-button {
+    width: 0px;
+    border: none;
+}
+
+QToolBar QToolButton::menu-arrow {
+    image: none;
+    width: 0px;
+    height: 0px;
+}
+
+/* Keep Dolphin's Places sidebar matching #09090B when QSS wraps Kvantum */
+QDockWidget,
+PlacesPanel,
+PlacesPanel > QWidget {
+    background-color: #09090B;
+}
+
+/* Hide Dolphin's floating corner status pill ("4 Folders") */
+DolphinStatusBar,
+DolphinStatusBar * {
+    min-width: 0px;
+    max-width: 0px;
+    min-height: 0px;
+    max-height: 0px;
+    margin: 0px;
+    padding: 0px;
+    border: none;
+    background: transparent;
+    color: transparent;
+}

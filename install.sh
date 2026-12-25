@@ -40,7 +40,7 @@ LOGIN_PKGS=(
 OS_PLUMBING_PKGS=(
   pipewire-pulse   # Pulls pipewire + wireplumber; PulseAudio compatibility
   pipewire-alsa    # Routes ALSA apps into PipeWire
-  networkmanager   # Network daemon + built-in nmtui
+  iwd              # Minimal Wi-Fi daemon (~3.6 MB RSS, pairs with impala)
   bluez            # Bluetooth daemon (bluetoothd)
   udisks2          # On-demand USB drive mounting in Dolphin
   libnotify        # notify-send CLI for screenshot/toggle toasts
@@ -69,8 +69,7 @@ WM_CORE_PKGS=(
   satty                   # On-demand screenshot annotation editor
   xdg-desktop-portal-wlr  # Screen sharing & capture portal for wlroots
   xdg-desktop-portal-gtk  # File picker & dark-mode settings portal
-  pavucontrol             # On-demand audio mixer & device switcher (0 MB closed)
-  nm-connection-editor    # On-demand GTK Wi-Fi/VPN editor (0 MB closed)
+  impala                  # On-demand Wi-Fi TUI in floating foot (0 MB closed)
   bluetui                 # On-demand Bluetooth TUI in floating foot (0 MB closed)
   lxqt-policykit          # Lightweight 92 KB GUI root auth agent
   fd                      # Fast file finder (Super+Shift+E + Neovim telescope)
@@ -83,7 +82,7 @@ THEME_CORE_PKGS=(
   archlinux-xdg-menu             # Populates Dolphin "Open With" outside Plasma
   kvantum                        # Qt6 dark theme engine (mono-dark)
   adw-gtk-theme                  # Clean dark GTK3 base + our 25-line CSS overrides
-  tela-circle-icon-theme-dracula # Icon theme
+  tela-circle-icon-theme-pink    # Icon theme (Void Rose)
   ttf-jetbrains-mono-nerd        # Monospace + Nerd Font glyphs (foot, waybar, fuzzel)
   cantarell-fonts                # Clean UI sans font
   noto-fonts-emoji               # Emoji glyphs for browsers, notifications & terminal
@@ -96,6 +95,9 @@ MANDATORY_PKGS=(
   "${WM_CORE_PKGS[@]}"
   "${THEME_CORE_PKGS[@]}"
 )
+CORE_AUR_PKGS=(
+  pipemixer               # Native PipeWire C/ncurses audio mixer TUI (0 MB closed)
+)
 
 # =============================================================================
 # PART 2: USER APPLICATIONS (ON TOP OF THE OS)
@@ -105,8 +107,13 @@ MANDATORY_PKGS=(
 # 2A. Shell, Editor & Dev Toolchain
 DEV_PKGS=(
   zsh
+  zsh-autosuggestions
+  zsh-syntax-highlighting
+  zsh-completions
+  fzf
   starship           # Your existing zsh prompt (.config/starship/starship.toml)
   neovim
+  tree-sitter-cli
   git
   github-cli
   base-devel         # Needed for yay, treesitter parsers, avante.nvim, DKMS
@@ -130,10 +137,8 @@ APP_AUR_PKGS=(
   delta-app-bin
 )
 
-# 2C. Audio Processing & Gaming (built for linux-lts; requires [multilib])
+# 2C. Gaming (built for linux-lts; requires [multilib])
 GAMING_PKGS=(
-  easyeffects        # Audio EQ / mic noise suppression / effects
-  lsp-plugins-lv2    # DSP plugins used by EasyEffects presets
   gamemode           # CPU governor + AMD iGPU high-perf clock profile
   lib32-gamemode     # 32-bit GameMode support (Steam/Wine)
   mangohud           # Optional FPS/frame-time overlay
@@ -161,14 +166,19 @@ POLISH_AUR_PKGS=(
 MANDATORY_CFGS=(
   mango
   waybar
+  wl-widgets
+  pipewire
+  pipemixer
   foot
   kanshi
   fuzzel
   mako
   swayidle
   swaylock
+  waypaper
   satty
   xdg-desktop-portal
+  helium-browser-flags.conf
   mimeapps.list
   xdg-terminals.list
   dolphinrc
@@ -183,7 +193,6 @@ MANDATORY_CFGS=(
 
 DEV_CFGS=(nvim zsh starship btop)
 APP_CFGS=(zed)
-GAMING_CFGS=(easyeffects gamemode.ini)
 
 MASK_USER_SERVICES=(
   nm-applet.service
@@ -396,7 +405,7 @@ apply_gsettings() {
     cursor="Bibata-Modern-Ice"
   fi
   if [[ $DRY_RUN -eq 1 ]]; then
-    echo "  [dry]  gsettings: color-scheme=prefer-dark, theme=adw-gtk3-dark, icon=Tela-circle-dracula, cursor=$cursor (24)"
+    echo "  [dry]  gsettings: color-scheme=prefer-dark, theme=adw-gtk3-dark, icon=Tela-circle-pink-dark, cursor=$cursor (24)"
     echo "  [dry]  write ~/.config/environment.d/10-cursor.conf (XCURSOR_THEME=$cursor)"
     return
   fi
@@ -409,7 +418,7 @@ apply_gsettings() {
   "${runner[@]}" "
     gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark'
     gsettings set org.gnome.desktop.interface gtk-theme 'adw-gtk3-dark'
-    gsettings set org.gnome.desktop.interface icon-theme 'Tela-circle-dracula'
+    gsettings set org.gnome.desktop.interface icon-theme 'Tela-circle-pink-dark'
     gsettings set org.gnome.desktop.interface cursor-theme '$cursor'
     gsettings set org.gnome.desktop.interface cursor-size 24
     gsettings set org.gnome.desktop.interface font-name 'Cantarell 10'
@@ -443,8 +452,53 @@ configure_plymouth() {
   fi
 }
 
+configure_network() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /etc/iwd/main.conf and /etc/systemd/network/20-wired.network"
+    echo "  [dry]  link /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf"
+    return
+  fi
+  sudo mkdir -p /etc/iwd /etc/systemd/network
+  sudo install -m644 "$REPO_DIR/etc/iwd/main.conf" /etc/iwd/main.conf
+  sudo install -m644 "$REPO_DIR/etc/systemd/network/20-wired.network" /etc/systemd/network/20-wired.network
+  sudo systemctl disable --now NetworkManager.service NetworkManager-dispatcher.service NetworkManager-wait-online.service >/dev/null 2>&1 || true
+  sudo systemctl enable --now systemd-resolved.service systemd-networkd.service iwd.service
+  sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+  echo "  [ok]   Configured standalone iwd + systemd-networkd + systemd-resolved."
+}
+
+configure_power_profile() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /usr/local/bin/power-epp-sync, /etc/tmpfiles.d/power-profile.conf, /etc/udev/rules.d/99-power-profile.rules"
+    echo "  [dry]  systemd-tmpfiles --create && udevadm control --reload && /usr/local/bin/power-epp-sync auto"
+    return
+  fi
+  sudo install -Dm755 "$REPO_DIR/usr/local/bin/power-epp-sync" /usr/local/bin/power-epp-sync
+  sudo install -Dm644 "$REPO_DIR/etc/tmpfiles.d/power-profile.conf" /etc/tmpfiles.d/power-profile.conf
+  sudo install -Dm644 "$REPO_DIR/etc/udev/rules.d/99-power-profile.rules" /etc/udev/rules.d/99-power-profile.rules
+  sudo systemd-tmpfiles --create /etc/tmpfiles.d/power-profile.conf
+  sudo udevadm control --reload
+  sudo /usr/local/bin/power-epp-sync auto
+  echo "  [ok]   Configured zero-daemon AMD P-State EPP auto-switch (AC/battery udev + tmpfiles.d)."
+}
+
+configure_gamemode() {
+  local src="$REPO_DIR/etc/gamemode.ini"
+  [[ -f "$src" ]] || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /etc/gamemode.ini (root-owned so [gpu] and [custom] are trusted)"
+    [[ -L "$DEST_DIR/gamemode.ini" ]] && echo "  [dry]  rm $DEST_DIR/gamemode.ini"
+    return
+  fi
+  sudo install -Dm644 "$src" /etc/gamemode.ini
+  if [[ -L "$DEST_DIR/gamemode.ini" ]]; then
+    rm "$DEST_DIR/gamemode.ini"
+  fi
+  echo "  [ok]   Installed /etc/gamemode.ini (removed user symlink so [gpu]/[custom] apply)."
+}
+
 enable_base_services() {
-  local sys_svcs=(NetworkManager.service bluetooth.service)
+  local sys_svcs=(iwd.service systemd-networkd.service systemd-resolved.service bluetooth.service)
   local usr_svcs=(pipewire-pulse.service wireplumber.service xdg-user-dirs.service)
 
   for svc in "${sys_svcs[@]}"; do
@@ -486,6 +540,86 @@ mask_bloat_services() {
   done
 }
 
+build_pweq() {
+  local src="$SRC_DIR/pipewire/pweq.c"
+  local bin="$HOME/.local/bin/pweq"
+  [[ -f "$src" ]] || return 0
+  if ! command -v gcc >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
+    echo "  [skip] gcc/pkg-config not installed yet — skipping pweq build."
+    return 0
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  gcc -O2 -Wall -Wextra -o $bin $src (ncursesw + libpipewire-0.3)"
+    return 0
+  fi
+  mkdir -p "$(dirname "$bin")"
+  # shellcheck disable=SC2046
+  gcc -O2 -Wall -Wextra -o "$bin" "$src" $(pkg-config --cflags --libs ncursesw libpipewire-0.3) -lm
+  strip -s "$bin" 2>/dev/null || true
+  echo "  [ok]   Built $bin (native PipeWire EQ TUI)."
+}
+
+build_wl_widgets() {
+  local dir="$SRC_DIR/wl-widgets"
+  [[ -d "$dir" ]] || return 0
+  if ! command -v gcc >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1 || ! command -v wayland-scanner >/dev/null 2>&1; then
+    echo "  [skip] gcc/pkg-config/wayland-scanner not installed yet — skipping wl-widgets build."
+    return 0
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  wayland-scanner + gcc -O2 -Wall -Wextra -> ~/.local/bin/{wallpick,calpick,audiopick,btpick,wifipick,syspick,eqpick}"
+    return 0
+  fi
+  local bdir
+  bdir="$(mktemp -d)"
+  wayland-scanner client-header /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml "$bdir/xdg-shell-client-protocol.h"
+  wayland-scanner private-code  /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml "$bdir/xdg-shell-protocol.c"
+  wayland-scanner client-header "$dir/wlr-layer-shell-unstable-v1.xml" "$bdir/wlr-layer-shell-unstable-v1-client-protocol.h"
+  wayland-scanner private-code  "$dir/wlr-layer-shell-unstable-v1.xml" "$bdir/wlr-layer-shell-unstable-v1-protocol.c"
+  wayland-scanner client-header /usr/share/wayland-protocols/stable/viewporter/viewporter.xml "$bdir/viewporter-client-protocol.h"
+  wayland-scanner private-code  /usr/share/wayland-protocols/stable/viewporter/viewporter.xml "$bdir/viewporter-protocol.c"
+  wayland-scanner client-header /usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml "$bdir/fractional-scale-v1-client-protocol.h"
+  wayland-scanner private-code  /usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml "$bdir/fractional-scale-v1-protocol.c"
+  mkdir -p "$HOME/.local/bin"
+  local common_flags
+  common_flags="$(pkg-config --cflags --libs wayland-client wayland-cursor cairo-ft freetype2 xkbcommon)"
+  # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/wallpick"  "$dir/wallpick.c"  "$bdir"/*.c $common_flags $(pkg-config --cflags --libs libjpeg) -lm -lpthread
+  # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/calpick"   "$dir/calpick.c"   "$bdir"/*.c $common_flags -lm
+  # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/audiopick" "$dir/audiopick.c" "$bdir"/*.c $common_flags -lm
+  # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/btpick"    "$dir/btpick.c"    "$bdir"/*.c $common_flags $(pkg-config --cflags --libs libsystemd) -lm -lpthread
+  # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/wifipick"  "$dir/wifipick.c"  "$bdir"/*.c $common_flags -lm -lpthread
+  # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/syspick"   "$dir/syspick.c"   "$bdir"/*.c $common_flags -lm
+  # shellcheck disable=SC2086
+  gcc -O2 -Wall -Wextra -Wno-unused-function -I"$bdir" -I"$dir" -o "$HOME/.local/bin/eqpick" "$dir/eqpick.c" "$bdir"/*.c $common_flags $(pkg-config --cflags --libs libpipewire-0.3) -lm -lpthread
+  rm -rf "$bdir"
+  strip -s "$HOME/.local/bin"/{wallpick,calpick,audiopick,btpick,wifipick,syspick,eqpick} 2>/dev/null || true
+  echo "  [ok]   Built pure-Wayland widgets: wallpick, calpick, audiopick, btpick, wifipick, syspick, eqpick."
+}
+
+link_hidden_apps() {
+  local dir="$REPO_DIR/.local/share/applications"
+  [[ -d "$dir" ]] || return 0
+  for f in "$dir"/*.desktop; do
+    [[ -e "$f" ]] || continue
+    link_one "$f" "$HOME/.local/share/applications/$(basename "$f")" "app-$(basename "$f")"
+  done
+}
+
+link_local_bins() {
+  local dir="$REPO_DIR/.local/bin"
+  [[ -d "$dir" ]] || return 0
+  for f in "$dir"/*; do
+    [[ -f "$f" ]] || continue
+    link_one "$f" "$HOME/.local/bin/$(basename "$f")" "bin-$(basename "$f")"
+  done
+}
+
 # =============================================================================
 # EXECUTION
 # =============================================================================
@@ -503,14 +637,21 @@ if group_selected "core"; then
       install_pacman_pkgs qt6ct
     fi
     ensure_yay
+    install_aur_pkgs "${CORE_AUR_PKGS[@]}"
   fi
   link_configs "${MANDATORY_CFGS[@]}"
+  link_hidden_apps
+  link_local_bins
   link_one "$REPO_DIR/wallpapers" "$HOME/Pictures/Wallpapers" "wallpapers"
   apply_gsettings
   configure_greetd
+  configure_network
+  configure_power_profile
   configure_plymouth
   enable_base_services
   mask_bloat_services
+  build_pweq
+  build_wl_widgets
   echo
 fi
 
@@ -550,10 +691,10 @@ if group_selected "apps"; then
   echo
 fi
 
-# --- PART 2C: Audio Processing & Gaming (linux-lts) ---
+# --- PART 2C: Gaming (linux-lts) ---
 if group_selected "gaming"; then
-  echo "[4/5] Audio & Gaming (easyeffects, gamemode, mangohud, gamescope, steam, wine, hydra, pcsx2, xpadneo + linux-lts-headers)"
-  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Enable [multilib] and install Audio & Gaming packages?" "y"; then
+  echo "[4/5] Gaming (gamemode, mangohud, gamescope, steam, wine, hydra, pcsx2, xpadneo + linux-lts-headers)"
+  if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Enable [multilib] and install Gaming packages?" "y"; then
     ensure_multilib
     install_pacman_pkgs "${GAMING_PKGS[@]}"
     install_aur_pkgs "${GAMING_AUR_PKGS[@]}"
@@ -566,8 +707,8 @@ if group_selected "gaming"; then
       fi
     fi
   fi
-  if ask "  Symlink EasyEffects & GameMode configs?" "y"; then
-    link_configs "${GAMING_CFGS[@]}"
+  if ask "  Install /etc/gamemode.ini?" "y"; then
+    configure_gamemode
   fi
   echo
 fi

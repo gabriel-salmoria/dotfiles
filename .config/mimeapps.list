@@ -1,9 +1,12 @@
 [Added Associations]
 application/pdf=zen.desktop;
 text/plain=nvim.desktop;dev.zed.Zed.desktop;
+x-scheme-handler/antigravity=antigravity-app.desktop;
 
 [Default Applications]
 application/pdf=zen.desktop
 inode/directory=org.kde.dolphin.desktop
 text/plain=nvim.desktop
 x-scheme-handler/hydralauncher=hydralauncher.desktop
+x-scheme-handler/antigravity=antigravity-app.desktop
+x-scheme-handler/discord-424004941485572097=discord-424004941485572097.desktop

@@ -1,59 +1,104 @@
 [Colors:Button]
-BackgroundAlternate=#2B2B2BFF
-BackgroundNormal=#1A1A1AFF
-DecorationFocus=#B8B8B8FF
-DecorationHover=#B8B8B8FF
-ForegroundNormal=#FFFFFFFF
+BackgroundAlternate=31,31,35
+BackgroundNormal=20,20,23
+DecorationFocus=228,228,231
+DecorationHover=161,161,170
+ForegroundActive=228,228,231
+ForegroundInactive=113,113,122
+ForegroundLink=228,228,231
+ForegroundNegative=244,114,182
+ForegroundNeutral=161,161,170
+ForegroundNormal=250,250,250
+ForegroundPositive=228,228,231
+ForegroundVisited=113,113,122
 
 [Colors:Complementary]
-BackgroundAlternate=#1A1A1AFF
-BackgroundNormal=#0F110DFF
-DecorationFocus=#B8B8B8FF
-DecorationHover=#B8B8B8FF
-ForegroundNormal=#FFFFFFFF
+BackgroundAlternate=20,20,23
+BackgroundNormal=9,9,11
+DecorationFocus=228,228,231
+DecorationHover=161,161,170
+ForegroundActive=228,228,231
+ForegroundInactive=113,113,122
+ForegroundLink=228,228,231
+ForegroundNegative=244,114,182
+ForegroundNeutral=161,161,170
+ForegroundNormal=250,250,250
+ForegroundPositive=228,228,231
+ForegroundVisited=113,113,122
 
 [Colors:Header]
-BackgroundAlternate=#1A1A1AFF
-BackgroundNormal=#0F110DFF
-DecorationFocus=#B8B8B8FF
-DecorationHover=#B8B8B8FF
-ForegroundInactive=#FFFFFFFF
-ForegroundNormal=#FFFFFFFF
+BackgroundAlternate=20,20,23
+BackgroundNormal=9,9,11
+DecorationFocus=228,228,231
+DecorationHover=161,161,170
+ForegroundActive=228,228,231
+ForegroundInactive=113,113,122
+ForegroundLink=228,228,231
+ForegroundNegative=244,114,182
+ForegroundNeutral=161,161,170
+ForegroundNormal=250,250,250
+ForegroundPositive=228,228,231
+ForegroundVisited=113,113,122
 
 [Colors:Selection]
-BackgroundAlternate=#D6D6D6FF
-BackgroundNormal=#B8B8B8FF
-DecorationFocus=#B8B8B8FF
-DecorationHover=#B8B8B8FF
-ForegroundNormal=#0F110DFF
+BackgroundAlternate=228,228,231
+BackgroundNormal=161,161,170
+DecorationFocus=228,228,231
+DecorationHover=161,161,170
+ForegroundActive=9,9,11
+ForegroundInactive=9,9,11
+ForegroundLink=9,9,11
+ForegroundNegative=244,114,182
+ForegroundNeutral=31,31,35
+ForegroundNormal=9,9,11
+ForegroundPositive=9,9,11
+ForegroundVisited=31,31,35
 
 [Colors:Tooltip]
-BackgroundNormal=#1A1A1AFF
-ForegroundNormal=#FFFFFFFF
+BackgroundAlternate=20,20,23
+BackgroundNormal=20,20,23
+DecorationFocus=228,228,231
+DecorationHover=161,161,170
+ForegroundInactive=113,113,122
+ForegroundNormal=250,250,250
 
 [Colors:View]
-BackgroundAlternate=#1A1A1AFF
-BackgroundNormal=#0F110DFF
-DecorationFocus=#B8B8B8FF
-DecorationHover=#B8B8B8FF
-ForegroundNormal=#FFFFFFFF
+BackgroundAlternate=20,20,23
+BackgroundNormal=9,9,11
+DecorationFocus=228,228,231
+DecorationHover=161,161,170
+ForegroundActive=228,228,231
+ForegroundInactive=113,113,122
+ForegroundLink=228,228,231
+ForegroundNegative=244,114,182
+ForegroundNeutral=161,161,170
+ForegroundNormal=250,250,250
+ForegroundPositive=228,228,231
+ForegroundVisited=113,113,122
 
 [Colors:Window]
-BackgroundAlternate=#1A1A1AFF
-BackgroundNormal=#0F110DFF
-DecorationFocus=#B8B8B8FF
-DecorationHover=#B8B8B8FF
-ForegroundNormal=#FFFFFFFF
+BackgroundAlternate=20,20,23
+BackgroundNormal=9,9,11
+DecorationFocus=228,228,231
+DecorationHover=161,161,170
+ForegroundActive=228,228,231
+ForegroundInactive=113,113,122
+ForegroundLink=228,228,231
+ForegroundNegative=244,114,182
+ForegroundNeutral=161,161,170
+ForegroundNormal=250,250,250
+ForegroundPositive=228,228,231
+ForegroundVisited=113,113,122
 
 [General]
-AccentColor=154,156,230
+AccentColor=228,228,231
 AccentColorFromWallpaper=false
 ColorScheme=MonoDark
 Name=MonoDark
 TerminalApplication=foot
 
 [Icons]
-Theme=Tela-circle-dracula
+Theme=Tela-circle-pink-dark
 
 [KDE]
 widgetStyle=kvantum
@@ -74,6 +119,10 @@ Sort hidden files last=false
 Sort reversed=false
 Speedbar Width=105
 View Style=DetailTree
+
+[PreviewSettings]
+EnableRemoteFolderThumbnail=false
+MaximumRemoteSize=0
 
 [UiSettings]
 ColorScheme=colors

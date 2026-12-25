@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Equalizer
+Comment=PipeWire 20-band parametric equalizer
+Exec=/home/gabs/.local/bin/eqpick
+Icon=multimedia-equalizer
+Categories=AudioVideo;Settings;
+Keywords=equalizer;eq;audio;pipewire;sound;pweq;

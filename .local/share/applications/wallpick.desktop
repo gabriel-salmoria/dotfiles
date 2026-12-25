@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Wallpapers
+Comment=Choose desktop wallpaper
+Exec=/home/gabs/.local/bin/wallpick
+Icon=preferences-desktop-wallpaper
+Categories=Settings;
+Keywords=wallpaper;background;theme;image;wallpick;

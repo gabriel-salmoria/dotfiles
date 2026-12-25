@@ -1,0 +1,22 @@
+# Ported 1:1 from EasyEffects equalizerrc
+Preamp: -10.5 dB
+Filter 1: ON PK Fc 24.13 Hz Gain 3.0 dB Q 2.92
+Filter 2: ON PK Fc 34.08 Hz Gain 3.0 dB Q 2.92
+Filter 3: ON PK Fc 48.14 Hz Gain 3.0 dB Q 2.93
+Filter 4: ON PK Fc 67.99 Hz Gain 3.0 dB Q 2.92
+Filter 5: ON PK Fc 96.04 Hz Gain 3.0 dB Q 2.92
+Filter 6: ON PK Fc 135.67 Hz Gain 2.0 dB Q 2.92
+Filter 7: ON PK Fc 191.63 Hz Gain 2.0 dB Q 2.92
+Filter 8: ON PK Fc 270.69 Hz Gain 2.0 dB Q 2.92
+Filter 9: ON PK Fc 382.36 Hz Gain 2.0 dB Q 2.92
+Filter 10: ON PK Fc 540.10 Hz Gain 0.0 dB Q 2.92
+Filter 11: ON PK Fc 762.91 Hz Gain 0.0 dB Q 2.92
+Filter 12: ON PK Fc 1077.64 Hz Gain 0.0 dB Q 2.92
+Filter 13: ON PK Fc 1522.21 Hz Gain 0.0 dB Q 2.92
+Filter 14: ON PK Fc 2150.18 Hz Gain 0.0 dB Q 2.92
+Filter 15: ON PK Fc 3037.20 Hz Gain 0.0 dB Q 2.92
+Filter 16: ON PK Fc 4290.17 Hz Gain 0.0 dB Q 2.92
+Filter 17: ON PK Fc 6060.02 Hz Gain -1.0 dB Q 2.92
+Filter 18: ON PK Fc 8560.01 Hz Gain -1.0 dB Q 2.92
+Filter 19: ON PK Fc 12091.33 Hz Gain -1.0 dB Q 2.92
+Filter 20: ON PK Fc 17079.46 Hz Gain -2.0 dB Q 2.92

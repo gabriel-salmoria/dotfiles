@@ -10,14 +10,14 @@ profile hdmi_external {
 
 profile dp1_external {
     output eDP-1 disable
-    output DP-1 enable mode 1920x1080@60.00 position 0,0 scale 1
+    output DP-1 enable mode 1920x1080 position 0,0 scale 1
 }
 
 profile dp2_external {
     output eDP-1 disable
-    output DP-2 enable mode 1920x1080@60.00 position 0,0 scale 1
+    output DP-2 enable mode 1920x1080 position 0,0 scale 1
 }
 
 profile laptop_only {
-    output eDP-1 enable mode 1920x1080@60.00 position 0,0 scale 1.25
+    output eDP-1 enable mode preferred position 0,0 scale 1.25
 }
