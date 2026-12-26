@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# plymouth-void-rose-bg — Swap the static Void Rose LUKS boot background & rebuild UKI.
+# Usage:
+#   sudo plymouth-void-rose-bg /path/to/wallpaper.{jpg,png,webp}
+#   sudo plymouth-void-rose-bg --current    (mirrors ~/.local/state/current-wallpaper)
+#   sudo plymouth-void-rose-bg --solid      (pure #09090b obsidian, 0 KB image)
+
+THEME_DIR="/usr/share/plymouth/themes/void-rose"
+OUT="$THEME_DIR/bg.png"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  sudo plymouth-void-rose-bg <image-path>
+  sudo plymouth-void-rose-bg --current
+  sudo plymouth-void-rose-bg --solid
+EOF
+  exit 1
+}
+
+[[ $# -eq 1 ]] || usage
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Run with sudo." >&2
+  exit 1
+fi
+
+mkdir -p "$THEME_DIR"
+
+if [[ "$1" == "--solid" ]]; then
+  rm -f "$OUT"
+  echo "[ok] Switched Void Rose LUKS background to solid #09090b."
+else
+  SRC="$1"
+  if [[ "$SRC" == "--current" ]]; then
+    USER_HOME="$(getent passwd "${SUDO_USER:-$USER}" | cut -d: -f6)"
+    SRC="$(readlink -f "$USER_HOME/.local/state/current-wallpaper")"
+  fi
+  if [[ ! -r "$SRC" ]]; then
+    echo "Cannot read image: $SRC" >&2
+    exit 1
+  fi
+  TMP="$(mktemp "$THEME_DIR/.bg.XXXXXX.png")"
+  trap 'rm -f "$TMP"' EXIT
+  # Aspect-fill 1920x1080 + exact lockwl.c 0.62 Void Rose obsidian scrim (#09090b)
+  ffmpeg -v error -y -i "$SRC" -f lavfi -i "color=c=0x09090b:s=1920x1080" \
+    -filter_complex "[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,format=rgba[bg];[1:v]format=rgba,colorchannelmixer=aa=0.62[scrim];[bg][scrim]overlay=0:0:format=auto,format=rgb24" \
+    -frames:v 1 -compression_level 9 "$TMP"
+  chmod 644 "$TMP"
+  mv -f "$TMP" "$OUT"
+  echo "[ok] Rendered 1920x1080 scrimmed background ($(du -h "$OUT" | cut -f1)) from $(basename "$SRC")."
+fi
+
+echo "[..] Rebuilding UKI (mkinitcpio -P)..."
+mkinitcpio -P
+echo "[ok] Done — active on next reboot."

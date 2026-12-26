@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""
+plymouth-void-rose-hex — Agnostic full-height hex-dump / GDB-disassembly
+background generator for the Void Rose Plymouth LUKS theme.
+
+Modes:
+  Default (hex):    xxd-style offset + hex bytes + ASCII from any file
+  --disasm (GDB):   objdump -d -M intel address + hex opcodes + x86-64 mnemonics
+                    from any compiled .o / ELF binary (auto-collapses long
+                    identical instruction runs like unrolled .rept loops)
+
+Usage:
+  sudo /usr/local/bin/plymouth-void-rose-hex --disasm /tmp/payload.o
+  sudo /usr/local/bin/plymouth-void-rose-hex /path/to/file
+  sudo /usr/local/bin/plymouth-void-rose-hex --default
+  /usr/local/bin/plymouth-void-rose-hex --disasm /path/to/bin --preview /tmp/out.png
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from PIL import Image, ImageDraw, ImageFont
+
+THEME_DIR = "/usr/share/plymouth/themes/void-rose"
+DEFAULT_OUT = os.path.join(THEME_DIR, "bg.png")
+FONT_PATH = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Medium.ttf"
+FONT_BOLD = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-SemiBold.ttf"
+
+PW, PH = 1920, 1080
+SCALE = 1.25  # matches MangoWM 1.25x logical (1536x864)
+BG_RGB = (0x09, 0x09, 0x0b)
+SCANLINE_RGB = (0x06, 0x06, 0x08)
+
+# Hex mode colors
+HEX_RGB = (0x2f, 0x2f, 0x37)
+ASCII_RGB = (0x3c, 0x3c, 0x46)
+
+# GDB / objdump disassembly colors (subtle dim hierarchy, never fights hero wordmark)
+DIS_SYM_RGB  = (0x54, 0x54, 0x62)
+DIS_ADDR_RGB = (0x34, 0x34, 0x3e)
+DIS_BYTE_RGB = (0x29, 0x29, 0x31)
+DIS_INSN_RGB = (0x46, 0x46, 0x54)
+DIS_NOTE_RGB = (0x52, 0x35, 0x45)  # faint muted rose tint for collapsed repeat markers
+
+BYTES_PER_LINE = 16
+MAX_LINES = 55  # fills 1080px height cleanly
+
+
+def default_payload() -> bytes:
+    """Built-in benign default: sanitized LUKS2 header + AES S-Box + SHA-256 constants."""
+    luks_hdr = bytearray(128)
+    luks_hdr[0:8] = b"LUKS\xba\xbe\x00\x02"
+    luks_hdr[8:16] = (0x4000).to_bytes(8, "big")
+    luks_hdr[16:24] = (1).to_bytes(8, "big")
+    luks_hdr[24:32] = b"luks2\x00\x00\x00"
+    luks_hdr[32:48] = b"sha256\x00".ljust(16, b"\x00")
+    luks_hdr[48:80] = b"aes-xts-plain64\x00".ljust(32, b"\x00")
+    luks_hdr[80:112] = b"argon2id\x00".ljust(32, b"\x00")
+    luks_hdr[112:128] = b"/dev/nvme0n1p2\x00\x00"
+
+    aes_sbox = bytes([
+        0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+        0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+        0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+        0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+        0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+        0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+        0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+        0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+        0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+        0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+        0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+        0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+        0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+        0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+        0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+        0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+    ])
+
+    sha256_iv = bytes.fromhex(
+        "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19"
+        "428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5"
+        "d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174"
+        "e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da"
+    )
+
+    json_meta = (
+        b'{"keyslots":{"0":{"type":"luks2","key_size":64,'
+        b'"af":{"type":"luks1","stripes":4000,"hash":"sha256"},'
+        b'"kdf":{"type":"argon2id","time":4,"memory":1048576,"cpus":4}}},'
+        b'"segments":{"0":{"type":"crypt","offset":"16777216","size":"dynamic",'
+        b'"cipher":"aes-xts-plain64","sector_size":512}}}\x00'
+    )
+    raw = bytes(luks_hdr) + json_meta + aes_sbox + sha256_iv
+    while len(raw) < MAX_LINES * BYTES_PER_LINE:
+        raw += aes_sbox
+    return raw[: MAX_LINES * BYTES_PER_LINE]
+
+
+def format_xxd_rows(data: bytes, base_offset: int) -> list[tuple[str, str]]:
+    rows = []
+    n = min(len(data), MAX_LINES * BYTES_PER_LINE)
+    for pos in range(0, n, BYTES_PER_LINE):
+        chunk = data[pos : pos + BYTES_PER_LINE]
+        pairs = []
+        for j in range(0, BYTES_PER_LINE, 2):
+            if j + 1 < len(chunk):
+                pairs.append(f"{chunk[j]:02x}{chunk[j+1]:02x}")
+            elif j < len(chunk):
+                pairs.append(f"{chunk[j]:02x}  ")
+            else:
+                pairs.append("    ")
+        left = f"{base_offset + pos:08x}: {' '.join(pairs)}"
+        asc = "".join(chr(b) if 0x20 <= b <= 0x7E else "." for b in chunk)
+        rows.append((left, asc))
+    return rows
+
+
+def parse_disasm(elf_path: str, func_filter: str | None = None, skip: int = 0) -> list[tuple]:
+    """
+    Runs objdump -d -M intel on any ELF/.o binary and returns styled rows:
+      ("sym",  "0x00000000 <func_name>:")
+      ("insn", "0040:", "0f ae 38", "clflush BYTE PTR [rax]")
+      ("note", "   ...  (repeated x400)")
+    Automatically collapses long consecutive identical instructions (e.g. .rept loops).
+    """
+    cmd = ["objdump", "-d", "-M", "intel", "-w", elf_path]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"objdump failed on {elf_path}")
+
+    sym_re = re.compile(r"^([0-9a-fA-F]+)\s+<([^>]+)>:\s*$")
+    ins_re = re.compile(r"^\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2}\s+)+)\s*(.*)$")
+
+    raw_rows = []
+    in_wanted = func_filter is None
+    for line in res.stdout.splitlines():
+        ms = sym_re.match(line)
+        if ms:
+            addr_hex, sym = ms.group(1), ms.group(2)
+            if func_filter is not None:
+                in_wanted = (func_filter.lower() in sym.lower())
+            if in_wanted:
+                short_addr = f"0x{int(addr_hex, 16):04x}"
+                if raw_rows:
+                    raw_rows.append(("blank",))
+                raw_rows.append(("sym", f"{short_addr} <{sym}>:"))
+            continue
+        if not in_wanted:
+            continue
+        mi = ins_re.match(line)
+        if mi:
+            addr_hex = mi.group(1)
+            raw_bytes = " ".join(mi.group(2).split())
+            insn = " ".join(mi.group(3).split())
+            if not insn:
+                continue
+            # Strip noisy '# 0x...' reloc comments if very long
+            if " # " in insn:
+                insn = insn.split(" # ", 1)[0].strip()
+            # Keep compact 2-space mnemonic formatting like GDB
+            parts = insn.split(" ", 1)
+            if len(parts) == 2:
+                insn_fmt = f"{parts[0]:<8s} {parts[1]}"
+            else:
+                insn_fmt = parts[0]
+            # Truncate raw bytes & instruction so column stays crisp and clear of center wordmark
+            b_list = raw_bytes.split()
+            if len(b_list) > 6:
+                raw_bytes = " ".join(b_list[:6]) + ".."
+            if len(insn_fmt) > 38:
+                insn_fmt = insn_fmt[:37] + "…"
+            addr_fmt = f"{int(addr_hex, 16):04x}:"
+            raw_rows.append(("insn", addr_fmt, raw_bytes, insn_fmt))
+
+    # Collapse runs of >= 4 identical consecutive instructions (e.g. .rept delay loops)
+    collapsed = []
+    i = 0
+    while i < len(raw_rows):
+        r = raw_rows[i]
+        if r[0] == "insn":
+            j = i + 1
+            while j < len(raw_rows) and raw_rows[j][0] == "insn" and raw_rows[j][3] == r[3]:
+                j += 1
+            run_len = j - i
+            if run_len >= 4:
+                collapsed.append(r)
+                collapsed.append(raw_rows[i + 1])
+                collapsed.append(("note", f"      ···  ×{run_len} ({r[3].strip()})"))
+                collapsed.append(raw_rows[j - 1])
+                i = j
+                continue
+        collapsed.append(r)
+        i += 1
+
+    if skip > 0:
+        collapsed = collapsed[skip:]
+    return collapsed[:MAX_LINES]
+
+
+def save_atomic(img: Image.Image, out_path: str) -> None:
+    parent = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".bg.", suffix=".png", dir=parent)
+    os.close(fd)
+    try:
+        img.save(tmp_path, format="PNG", optimize=True)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def new_canvas(scanlines: bool) -> tuple[Image.Image, ImageDraw.ImageDraw]:
+    img = Image.new("RGB", (PW, PH), BG_RGB)
+    draw = ImageDraw.Draw(img)
+    if scanlines:
+        for y in range(0, PH, 4):
+            draw.line([(0, y), (PW, y)], fill=SCANLINE_RGB, width=1)
+    return img, draw
+
+
+def render_hex_bg(data: bytes, base_offset: int, out_path: str, scanlines: bool = True) -> None:
+    img, draw = new_canvas(scanlines)
+    font_px = int(round(9.0 * SCALE))
+    try:
+        font = ImageFont.truetype(FONT_PATH, font_px)
+    except OSError:
+        font = ImageFont.load_default()
+
+    rows = format_xxd_rows(data, base_offset)
+    x_hex = int(round(28 * SCALE))
+    y_top = int(round(26 * SCALE))
+    step_y = int(round(14.8 * SCALE))
+
+    sample_left = "00000000: 0000 0000 0000 0000 0000 0000 0000 0000"
+    left_w = draw.textlength(sample_left, font=font)
+    x_asc = int(round(x_hex + left_w + 10 * SCALE))
+
+    for i, (left, asc) in enumerate(rows):
+        y = y_top + i * step_y
+        if y + font_px > PH - int(round(18 * SCALE)):
+            break
+        draw.text((x_hex, y), left, fill=HEX_RGB, font=font)
+        draw.text((x_asc, y), asc, fill=ASCII_RGB, font=font)
+
+    save_atomic(img, out_path)
+
+
+def render_disasm_bg(rows: list[tuple], out_path: str, scanlines: bool = True) -> None:
+    img, draw = new_canvas(scanlines)
+    font_px = int(round(9.0 * SCALE))
+    try:
+        font = ImageFont.truetype(FONT_PATH, font_px)
+        font_b = ImageFont.truetype(FONT_BOLD, font_px)
+    except OSError:
+        font = font_b = ImageFont.load_default()
+
+    x0 = int(round(28 * SCALE))
+    y_top = int(round(26 * SCALE))
+    step_y = int(round(14.8 * SCALE))
+
+    x_addr = x0 + int(round(8 * SCALE))
+    x_bytes = x_addr + int(round(draw.textlength("0000: ", font=font) + 4 * SCALE))
+    x_insn = x_bytes + int(round(draw.textlength("00 00 00 00 00 00.. ", font=font) + 4 * SCALE))
+
+    for i, row in enumerate(rows):
+        y = y_top + i * step_y
+        if y + font_px > PH - int(round(18 * SCALE)):
+            break
+        kind = row[0]
+        if kind == "blank":
+            continue
+        elif kind == "sym":
+            draw.text((x0, y), row[1], fill=DIS_SYM_RGB, font=font_b)
+        elif kind == "note":
+            draw.text((x_addr, y), row[1], fill=DIS_NOTE_RGB, font=font)
+        elif kind == "insn":
+            draw.text((x_addr, y), row[1], fill=DIS_ADDR_RGB, font=font)
+            draw.text((x_bytes, y), row[2], fill=DIS_BYTE_RGB, font=font)
+            draw.text((x_insn, y), row[3], fill=DIS_INSN_RGB, font=font)
+
+    save_atomic(img, out_path)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Render a full-height xxd hex-dump or GDB/objdump disassembly background for Void Rose Plymouth."
+    )
+    ap.add_argument("file", nargs="?", help="Input file (any file for hex mode; compiled .o/ELF for --disasm)")
+    ap.add_argument("--disasm", action="store_true", help="GDB/objdump Intel x86-64 disassembly mode (collapses loops)")
+    ap.add_argument("--func", default=None, help="With --disasm: only include functions matching substring")
+    ap.add_argument("--skip", type=int, default=0, help="With --disasm: skip first N output lines")
+    ap.add_argument("--default", action="store_true", help="Use built-in sanitized LUKS2 + AES S-Box bytes")
+    ap.add_argument("--offset", default="0", help="Hex mode starting byte offset (decimal or 0x hex)")
+    ap.add_argument("--no-scanlines", action="store_true", help="Disable subtle CRT scanlines")
+    ap.add_argument("--no-rebuild", action="store_true", help="Write bg.png without running mkinitcpio -P")
+    ap.add_argument("--preview", metavar="OUT_PNG", help="Write preview PNG to OUT_PNG without sudo/rebuild")
+    args = ap.parse_args()
+
+    if not args.default and not args.file:
+        ap.error("Provide an input file path or pass --default")
+
+    out_path = args.preview if args.preview else DEFAULT_OUT
+    if not args.preview and os.geteuid() != 0:
+        print("Run with sudo to install into /usr/share/plymouth/themes/void-rose (or use --preview OUT.png).", file=sys.stderr)
+        return 1
+
+    if args.disasm:
+        if not args.file or not os.path.isfile(args.file):
+            print(f"Error: ELF/object file not found: {args.file}", file=sys.stderr)
+            return 1
+        try:
+            rows = parse_disasm(args.file, func_filter=args.func, skip=args.skip)
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+        if not rows:
+            print("Error: no disassembly lines matched.", file=sys.stderr)
+            return 1
+        render_disasm_bg(rows, out_path, scanlines=not args.no_scanlines)
+        sz_kb = os.path.getsize(out_path) / 1024.0
+        print(f"[ok] Rendered {len(rows)} GDB/objdump lines from {os.path.basename(args.file)} -> {out_path} ({sz_kb:.1f} KB)")
+    else:
+        base_offset = int(args.offset, 0)
+        if base_offset < 0:
+            ap.error("--offset must be >= 0")
+        if args.default:
+            data = default_payload()
+            src_label = "built-in LUKS2 + AES S-Box"
+        else:
+            if not os.path.isfile(args.file):
+                print(f"Error: file not found: {args.file}", file=sys.stderr)
+                return 1
+            with open(args.file, "rb") as f:
+                f.seek(base_offset)
+                data = f.read(MAX_LINES * BYTES_PER_LINE)
+            if not data:
+                print(f"Error: no bytes at offset {hex(base_offset)} in {args.file}", file=sys.stderr)
+                return 1
+            src_label = os.path.basename(args.file)
+        render_hex_bg(data, base_offset, out_path, scanlines=not args.no_scanlines)
+        sz_kb = os.path.getsize(out_path) / 1024.0
+        print(f"[ok] Rendered {len(data)} bytes from {src_label} -> {out_path} ({sz_kb:.1f} KB)")
+
+    if not args.preview and not args.no_rebuild:
+        print("[..] Rebuilding UKI (mkinitcpio -P)...")
+        rc = subprocess.call(["mkinitcpio", "-P"])
+        if rc != 0:
+            return rc
+        print("[ok] UKI updated — active on next reboot.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

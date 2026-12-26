@@ -1,5 +1,5 @@
 # Idle pipeline (managed by Display menu)
-timeout 300 'brightnessctl -s && brightnessctl s 1%' resume 'brightnessctl -r'
+timeout 180 'brightnessctl -s && brightnessctl s 1%' resume 'brightnessctl -r'
 timeout 600 '/home/gabs/.local/bin/lockwl -f'
 timeout 780 'wlopm --off "*"' resume 'wlopm --on "*"'
 timeout 980 'systemctl suspend'

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Zero-overhead one-shot VPN auto-connect on login (exits to 0 MB RAM).
+# Waits briefly for a default IPv4 route (Wi-Fi/Ethernet DHCP) without blocking
+# MangoWM startup, then connects to the lowest-latency WireGuard profile.
+
+set -euo pipefail
+
+# Already connected? Nothing to do.
+for ue in /sys/class/net/*/uevent; do
+    [[ -r "$ue" ]] || continue
+    if grep -qx 'DEVTYPE=wireguard' "$ue" 2>/dev/null; then
+        exit 0
+    fi
+done
+
+[[ -x /usr/local/bin/wg-switch ]] || exit 0
+[[ -s /var/lib/wg-switch/profiles.tsv ]] || exit 0
+
+# Wait up to 20s for a default IPv4 route (non-blocking background exec_once)
+ready=0
+for _ in $(seq 1 40); do
+    if ip -4 route show default 2>/dev/null | grep -q .; then
+        ready=1
+        break
+    fi
+    sleep 0.5
+done
+
+[[ "$ready" -eq 1 ]] || exit 0
+sleep 0.5
+
+# Double-check user didn't connect manually during the wait
+for ue in /sys/class/net/*/uevent; do
+    [[ -r "$ue" ]] || continue
+    if grep -qx 'DEVTYPE=wireguard' "$ue" 2>/dev/null; then
+        exit 0
+    fi
+done
+
+exec /usr/local/bin/wg-switch fastest >/dev/null 2>&1

@@ -1,0 +1,11 @@
+[Plymouth Theme]
+Name=Void Rose
+Description=Void Rose Swiss Left LUKS2 boot splash matching lockwl Style 2
+ModuleName=script
+Font=IBM Plex Sans
+MonospaceFont=IBM Plex Sans
+
+[script]
+ImageDir=/usr/share/plymouth/themes/void-rose
+ScriptFile=/usr/share/plymouth/themes/void-rose/void-rose.script
+ConsoleLogBackgroundColor=0x09090bff

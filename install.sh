@@ -454,13 +454,24 @@ configure_greetd() {
 }
 
 configure_plymouth() {
+  local theme_src="$REPO_DIR/usr/share/plymouth/themes/void-rose"
+  local conf_src="$REPO_DIR/etc/plymouth/plymouthd.conf"
+  local helper_src="$REPO_DIR/usr/local/bin/plymouth-void-rose-bg"
+  local hex_src="$REPO_DIR/usr/local/bin/plymouth-void-rose-hex"
   if [[ $DRY_RUN -eq 1 ]]; then
-    echo "  [dry]  plymouth-set-default-theme spinner (see README.md for mkinitcpio + kernel cmdline)"
+    echo "  [dry]  install void-rose Plymouth theme + /etc/plymouth/plymouthd.conf + plymouth-void-rose-{bg,hex}"
     return
   fi
   if command -v plymouth-set-default-theme >/dev/null 2>&1; then
-    sudo plymouth-set-default-theme spinner || true
-    echo "  [ok]   Plymouth theme set to 'spinner'. Add 'plymouth' to /etc/mkinitcpio.conf HOOKS and run 'sudo mkinitcpio -P' (see README.md)."
+    if [[ -d "$theme_src" ]]; then
+      sudo mkdir -p /usr/share/plymouth/themes/void-rose
+      sudo install -m644 "$theme_src"/* /usr/share/plymouth/themes/void-rose/
+    fi
+    [[ -f "$conf_src" ]] && sudo install -Dm644 "$conf_src" /etc/plymouth/plymouthd.conf
+    [[ -f "$helper_src" ]] && sudo install -Dm755 "$helper_src" /usr/local/bin/plymouth-void-rose-bg
+    [[ -f "$hex_src" ]] && sudo install -Dm755 "$hex_src" /usr/local/bin/plymouth-void-rose-hex
+    sudo plymouth-set-default-theme void-rose || true
+    echo "  [ok]   Installed 'void-rose' Plymouth theme. Ensure 'plymouth' precedes 'encrypt' in /etc/mkinitcpio.conf HOOKS and 'quiet splash' is in /etc/kernel/cmdline, then run 'sudo mkinitcpio -P'."
   fi
 }
 
