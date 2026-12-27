@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Files (wlfm)
+Comment=Pure-Wayland File Explorer
+Exec=wlfm %u
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupWMClass=wlfm

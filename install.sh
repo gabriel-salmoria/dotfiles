@@ -725,6 +725,21 @@ build_wl_widgets() {
   rm -rf "$bdir"
   strip -s "$HOME/.local/bin"/{wallpick,calpick,audiopick,btpick,wifipick,vpnpick,syspick,eqpick,shotpick,shotdraw,clippick,lockwl,polkit-wl} 2>/dev/null || true
   echo "  [ok]   Built pure-Wayland widgets: wallpick, calpick, audiopick, btpick, wifipick, vpnpick, syspick, eqpick, shotpick, shotdraw, clippick, lockwl, polkit-wl."
+
+  local fmdir="$SRC_DIR/wlfm"
+  if [[ -d "$fmdir" ]]; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "  [dry]  make -C $fmdir install -> ~/.local/bin/{wlfm,wlfm-thumbd,wlfm-portal} + wlfm.desktop"
+    else
+      make -C "$fmdir" install >/dev/null && make -C "$fmdir" clean >/dev/null
+      install -Dm644 "$REPO_DIR/.local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.wlfm.service" \
+        "$HOME/.local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.wlfm.service"
+      install -Dm644 "$REPO_DIR/.local/share/dbus-1/services/org.freedesktop.FileManager1.service" \
+        "$HOME/.local/share/dbus-1/services/org.freedesktop.FileManager1.service"
+      busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig 2>/dev/null || true
+      echo "  [ok]   Built pure-Wayland file explorer & portal: wlfm, wlfm-thumbd, wlfm-portal."
+    fi
+  fi
 }
 
 link_hidden_apps() {
