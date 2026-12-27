@@ -1,0 +1,10 @@
+#!/bin/sh
+# Triggered non-blockingly by udev when an Android ADB device is plugged in.
+# Establishes 1-cable lossless USB tunnel to wllink-d (works on campus eduroam / strict firewalls).
+(
+  sleep 1
+  if id -u gabs >/dev/null 2>&1; then
+    su -s /bin/sh gabs -c 'adb reverse tcp:51820 tcp:51820 >/dev/null 2>&1 || true'
+  fi
+) </dev/null >/dev/null 2>&1 &
+exit 0

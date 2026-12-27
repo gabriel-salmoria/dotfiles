@@ -1,0 +1,2 @@
+# Must run before 73-seat-late.rules so systemd-logind grants active-seat uaccess ACL
+KERNEL=="v4l2loopback", TAG+="uaccess"

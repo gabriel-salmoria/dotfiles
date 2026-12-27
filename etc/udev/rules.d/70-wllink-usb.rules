@@ -1,0 +1,2 @@
+# Auto-arm ADB TCP reverse tunnel (tcp:51820) when an Android USB debugging device connects
+ACTION=="add", SUBSYSTEM=="usb", ENV{ID_USB_INTERFACES}=="*:ff4201:*", TAG+="systemd", RUN+="/usr/local/bin/wllink-usb-hook"

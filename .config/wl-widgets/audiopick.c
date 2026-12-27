@@ -477,7 +477,9 @@ static void parse_pactl_nodes(AudioState *s, const char *kind, const char *cur_n
                 muted = true;
             } else if (strncmp(p, "Volume: ", 8) == 0) {
                 vol = parse_vol_pct(p);
-            } else if (strstr(p, "node.virtual = \"true\"") && strncmp(pw_name, "bluez_", 6) != 0) {
+            } else if (strstr(p, "node.virtual = \"true\"") &&
+                       strncmp(pw_name, "bluez_", 6) != 0 &&
+                       strncmp(pw_name, "wllink_", 7) != 0) {
                 is_virtual = true;
             }
         }

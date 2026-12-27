@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.VoidRose" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">#09090B</item>
+        <item name="android:statusBarColor">#09090B</item>
+        <item name="android:navigationBarColor">#09090B</item>
+        <item name="android:textColorPrimary">#FAFAFA</item>
+        <item name="android:textColorSecondary">#71717A</item>
+        <item name="colorAccent">#F472B6</item>
+        <item name="colorControlActivated">#F472B6</item>
+        <item name="colorControlNormal">#71717A</item>
+    </style>
+</resources>

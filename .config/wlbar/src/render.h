@@ -115,6 +115,11 @@ typedef struct {
     TrayIconSnap tray[MAX_TRAY_ICONS];
     int tray_count;
 
+    /* Right: conditional Phone Link (hidden when disconnected) */
+    bool phone_connected;
+    int phone_battery; /* -1 if unknown */
+    bool phone_usb;
+
     /* Right: conditional status (recording / DND) */
     bool recording;
     bool dnd;
@@ -154,6 +159,7 @@ typedef enum {
     PILL_CLOCK,
     PILL_TRAY_ITEM,
     PILL_STATUS,
+    PILL_PHONE,
     PILL_BACKLIGHT,
     PILL_AUDIO,
     PILL_NETWORK,

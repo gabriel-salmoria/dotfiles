@@ -114,6 +114,17 @@ static void on_pill_click(void *ud, const BarHit *hit, int button, int output_w)
         if (button == 0 && sys_click_status(app->sys)) wl_bar_mark_dirty(app->bar);
         break;
 
+    case PILL_PHONE:
+        bin_path(bin, sizeof(bin), "wllinkpick");
+        if (button == 0) {
+            const char *av[] = { bin, NULL };
+            spawn_detached(av, hit->anchor_x, true);
+        } else if (button == 2) {
+            const char *av[] = { bin, "--pair", "--center", NULL };
+            spawn_detached(av, hit->anchor_x, false);
+        }
+        break;
+
     case PILL_BACKLIGHT:
         bin_path(bin, sizeof(bin), "syspick");
         if (button == 0) {
@@ -368,6 +379,7 @@ int main(int argc, char **argv) {
     sigaddset(&mask, SIGRTMIN + 8);
     sigaddset(&mask, SIGRTMIN + 9);
     sigaddset(&mask, SIGRTMIN + 10);
+    sigaddset(&mask, SIGRTMIN + 11);
     sigprocmask(SIG_BLOCK, &mask, NULL);
     int sig_fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
 
@@ -492,6 +504,8 @@ int main(int argc, char **argv) {
                     if (sys_refresh_status(app.sys)) dirty = true;
                 } else if (s == SIGRTMIN + 10) {
                     if (sys_refresh_vpn(app.sys)) dirty = true;
+                } else if (s == SIGRTMIN + 11) {
+                    if (sys_refresh_phone(app.sys)) dirty = true;
                 }
             }
         }

@@ -13,8 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -78,6 +80,7 @@ typedef enum {
     CTX_ACT_PIN_PLACE,
     CTX_ACT_UNPIN_PLACE,
     CTX_ACT_COPY_PATH,
+    CTX_ACT_SEND_PHONE,
     CTX_ACT_OPEN_TERM,
     CTX_ACT_PROPS,
 } CtxAction;
@@ -1800,6 +1803,34 @@ static void add_ctx(AppUI *ui, const char *lbl, const char *hint, CtxAction act,
     m->has_sub = has_sub;
 }
 
+static bool wllink_phone_connected(void) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    char path[108];
+    if (rt && rt[0]) snprintf(path, sizeof(path), "%.90s/wllink.sock", rt);
+    else snprintf(path, sizeof(path), "/tmp/wllink-%u.sock", (unsigned)getuid());
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 40000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un sun = {0};
+    sun.sun_family = AF_UNIX;
+    snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", path);
+    bool conn = false;
+    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) == 0 &&
+        send(fd, "STATUS\n", 7, MSG_NOSIGNAL) == 7) {
+        char buf[512];
+        ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+        if (n > 0) {
+            buf[n] = '\0';
+            if (strstr(buf, "connected=1") != NULL) conn = true;
+        }
+    }
+    close(fd);
+    return conn;
+}
+
 static void open_context_menu(AppUI *ui, double x, double y, int item_idx, int place_idx) {
     Tab *t = cur_tab(ui);
     ui->ctx_count = 0;
@@ -1868,6 +1899,9 @@ static void open_context_menu(AppUI *ui, double x, double y, int item_idx, int p
         if (sel == 1) add_ctx(ui, "Rename", "F2", CTX_ACT_RENAME, false, false, false);
         add_ctx(ui, "Compress (.zip)", "", CTX_ACT_COMPRESS_ZIP, false, false, false);
         add_ctx(ui, "Compress (.tar.zst)", "", CTX_ACT_COMPRESS_TARZST, true, false, false);
+        if (!e->is_dir && wllink_phone_connected()) {
+            add_ctx(ui, "Send to Phone", "", CTX_ACT_SEND_PHONE, true, false, false);
+        }
         add_ctx(ui, "Move to Trash", "Del", CTX_ACT_TRASH, false, false, false);
         add_ctx(ui, "Delete Permanently", "S+Del", CTX_ACT_DELETE_PERM, true, true, false);
         add_ctx(ui, "Copy Path", "", CTX_ACT_COPY_PATH, false, false, false);
@@ -2008,6 +2042,38 @@ static void exec_ctx_action(AppUI *ui, CtxAction act) {
         else wl_win_set_clipboard_text(ui->win, t->dl.path);
         show_toast(ui, "Path copied", false);
         break;
+    case CTX_ACT_SEND_PHONE: {
+        char **p = NULL;
+        int n = collect_selected_paths(t, &p, false);
+        if (n > 0) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                setsid();
+                int dn = open("/dev/null", O_RDWR);
+                if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+                pid_t p2 = fork();
+                if (p2 == 0) {
+                    char **av = calloc((size_t)n + 3, sizeof(char *));
+                    if (av) {
+                        const char *home = getenv("HOME");
+                        char ctl_bin[PATH_MAX];
+                        snprintf(ctl_bin, sizeof(ctl_bin), "%.3900s/.local/bin/wllink-ctl", home ? home : "");
+                        av[0] = ctl_bin;
+                        av[1] = "send";
+                        for (int k = 0; k < n; k++) av[2 + k] = p[k];
+                        execv(ctl_bin, av);
+                    }
+                    _exit(127);
+                }
+                _exit(0);
+            } else if (pid > 0) {
+                waitpid(pid, NULL, WNOHANG);
+            }
+            show_toast(ui, n == 1 ? "Sending to phone\xe2\x80\xa6" : "Sending files to phone\xe2\x80\xa6", false);
+        }
+        free_paths(p, n);
+        break;
+    }
     case CTX_ACT_OPEN_TERM:
         if (t->focus_idx >= 0 && (size_t)t->focus_idx < t->dl.vis_count &&
             t->dl.all[t->dl.vis[t->focus_idx]].is_dir) {
@@ -2678,7 +2744,7 @@ static void draw_viewport(AppUI *ui, cairo_t *cr) {
                 te_draw(&ui->rename_te, &ui->r, cr, rx + 4, lbl_y - 11, rw - 8, 22, 11.5, false, true);
             } else {
                 cr_draw_text_2line(&ui->r, cr, rx + 6, lbl_y, rw - 12, 12.0, 15.0,
-                                   sel, nc, ALIGN_CENTER, e->name);
+                                   false, nc, ALIGN_CENTER, e->name);
             }
         }
     }

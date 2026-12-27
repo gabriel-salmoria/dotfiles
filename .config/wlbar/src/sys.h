@@ -24,10 +24,11 @@ bool sys_on_udev(SysMon *s);
 bool sys_on_netlink(SysMon *s);
 bool sys_on_clock(SysMon *s);
 
-/* Explicit refresh hooks (called on SIGRTMIN+8/9/10) */
+/* Explicit refresh hooks (called on SIGRTMIN+8/9/10/11) */
 bool sys_refresh_power_profile(SysMon *s);
 bool sys_refresh_status(SysMon *s);
 bool sys_refresh_vpn(SysMon *s);
+bool sys_refresh_phone(SysMon *s);
 
 /* In-process click action for conditional Status pill (stop recording or exit DND) */
 bool sys_click_status(SysMon *s);

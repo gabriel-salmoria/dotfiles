@@ -1,0 +1,12 @@
+[Unit]
+Description=wllink — encrypted low-latency Android companion daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/home/gabs/.local/bin/wllink-d
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

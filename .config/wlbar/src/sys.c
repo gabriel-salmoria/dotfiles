@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -63,6 +64,9 @@ struct SysMon {
 
     bool recording;
     bool dnd;
+    bool phone_connected;
+    int phone_battery;
+    bool phone_usb;
     bool dirty_from_cb;
 };
 
@@ -505,6 +509,7 @@ static bool refresh_bluez(SysMon *s) {
         s->bt_kind = BT_OFF;
         s->bt_alias[0] = '\0';
         s->bt_battery = -1;
+    s->phone_battery = -1;
         return ch;
     }
 
@@ -746,6 +751,7 @@ SysMon *sys_create(sd_bus *sess_bus) {
     s->nl_fd = -1;
     s->clock_fd = -1;
     s->bt_battery = -1;
+    s->phone_battery = -1;
 
     discover_sysfs(s);
 
@@ -808,6 +814,7 @@ SysMon *sys_create(sd_bus *sess_bus) {
     refresh_iwd(s);
     refresh_bluez(s);
     sys_refresh_status(s);
+    sys_refresh_phone(s);
     return s;
 }
 
@@ -880,6 +887,53 @@ bool sys_on_clock(SysMon *s) {
     return update_clock(s);
 }
 
+bool sys_refresh_phone(SysMon *s) {
+    if (!s) return false;
+    bool conn = false;
+    int bat = -1;
+    bool is_usb = false;
+
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    char path[108];
+    if (rt && rt[0]) snprintf(path, sizeof(path), "%.90s/wllink.sock", rt);
+    else snprintf(path, sizeof(path), "/tmp/wllink-%u.sock", (unsigned)getuid());
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        struct sockaddr_un sun = {0};
+        sun.sun_family = AF_UNIX;
+        snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", path);
+        if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) == 0) {
+            if (send(fd, "STATUS\n", 7, MSG_NOSIGNAL) == 7) {
+                char buf[1024];
+                ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    char *p = buf;
+                    while (p && *p) {
+                        char *nl = strchr(p, '\n');
+                        if (nl) *nl = '\0';
+                        if (strcmp(p, "connected=1") == 0) conn = true;
+                        else if (strncmp(p, "battery=", 8) == 0) bat = atoi(p + 8);
+                        else if (strcmp(p, "transport=usb") == 0) is_usb = true;
+                        p = nl ? nl + 1 : NULL;
+                    }
+                }
+            }
+        }
+        close(fd);
+    }
+
+    bool ch = (conn != s->phone_connected || bat != s->phone_battery || is_usb != s->phone_usb);
+    s->phone_connected = conn;
+    s->phone_battery = bat;
+    s->phone_usb = is_usb;
+    return ch;
+}
+
 void sys_fill_snap(const SysMon *s, BarSnap *snap) {
     if (!s || !snap) return;
     snprintf(snap->clock_str, sizeof(snap->clock_str), "%s", s->clock_str);
@@ -910,4 +964,7 @@ void sys_fill_snap(const SysMon *s, BarSnap *snap) {
 
     snap->recording = s->recording;
     snap->dnd = s->dnd;
+    snap->phone_connected = s->phone_connected;
+    snap->phone_battery = s->phone_battery;
+    snap->phone_usb = s->phone_usb;
 }

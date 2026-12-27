@@ -500,16 +500,30 @@ static void apply_display_code(SysState *s, int code) {
 static void read_portal_stdin(SysState *s) {
     s->nportal = 0;
     s->portal_chosen = -1;
-    char line[128];
-    while (s->nportal < 8 && fgets(line, sizeof(line), stdin)) {
-        line[strcspn(line, "\r\n")] = '\0';
-        if (!line[0]) continue;
-        snprintf(s->portal_items[s->nportal], 64, "%.63s", line);
-        s->portal_sub[s->nportal][0] = '\0';
-        s->nportal++;
+    /* Only read piped stdin (chooser_type=dmenu); never hang if stdin is a TTY or empty (simple mode) */
+    if (!isatty(STDIN_FILENO)) {
+        struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
+        if (poll(&pfd, 1, 80) > 0 && (pfd.revents & POLLIN)) {
+            char line[128];
+            while (s->nportal < 8 && fgets(line, sizeof(line), stdin)) {
+                line[strcspn(line, "\r\n")] = '\0';
+                if (!line[0]) continue;
+                snprintf(s->portal_items[s->nportal], 64, "%.63s", line);
+                s->portal_sub[s->nportal][0] = '\0';
+                s->nportal++;
+            }
+        }
     }
-    /* Enrich with resolution from wlr-randr / mango */
+    /* Query wlr-randr for output enrichment AND automatic fallback if chooser_type=simple passed empty stdin */
     read_displays(s);
+    if (s->nportal == 0) {
+        for (int j = 0; j < s->nouts && s->nportal < 8; j++) {
+            if (!s->outs[j].enabled || !s->outs[j].name[0]) continue;
+            snprintf(s->portal_items[s->nportal], 64, "%.63s", s->outs[j].name);
+            s->portal_sub[s->nportal][0] = '\0';
+            s->nportal++;
+        }
+    }
     for (int i = 0; i < s->nportal; i++) {
         for (int j = 0; j < s->nouts; j++) {
             if (strcmp(s->portal_items[i], s->outs[j].name) == 0 && s->outs[j].w > 0) {
