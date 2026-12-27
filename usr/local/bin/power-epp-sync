@@ -13,7 +13,7 @@ GPU_FILE="/sys/class/drm/card1/device/power_dpm_force_performance_level"
 AC_FILE="/sys/class/power_supply/ACAD/online"
 
 signal_waybar() {
-    /usr/bin/pkill -x -RTMIN+8 waybar 2>/dev/null || true
+    /usr/bin/pkill -x -RTMIN+8 wlbar 2>/dev/null || /usr/bin/pkill -x -RTMIN+8 waybar 2>/dev/null || true
 }
 
 apply_epp() {

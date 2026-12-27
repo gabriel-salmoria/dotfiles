@@ -740,6 +740,16 @@ build_wl_widgets() {
       echo "  [ok]   Built pure-Wayland file explorer & portal: wlfm, wlfm-thumbd, wlfm-portal."
     fi
   fi
+
+  local bardir="$SRC_DIR/wlbar"
+  if [[ -d "$bardir" ]]; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "  [dry]  make -C $bardir install -> ~/.local/bin/wlbar"
+    else
+      make -C "$bardir" install >/dev/null && make -C "$bardir" clean >/dev/null
+      echo "  [ok]   Built pure-Wayland status bar: wlbar."
+    fi
+  fi
 }
 
 link_hidden_apps() {

@@ -25,7 +25,7 @@ INDEX="$STATE_DIR/profiles.tsv"
 LAST_FILE="$STATE_DIR/last"
 
 signal_waybar() {
-    /usr/bin/pkill -x -RTMIN+10 waybar 2>/dev/null || true
+    /usr/bin/pkill -x -RTMIN+10 wlbar 2>/dev/null || /usr/bin/pkill -x -RTMIN+10 waybar 2>/dev/null || true
 }
 
 send_note() {

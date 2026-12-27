@@ -1294,7 +1294,13 @@ static inline int wl_card_run(WlCard *c) {
     wl_theme_load(&c->theme);
 
     if (c->anchor == WL_ANCHOR_TOP_CURSOR && !c->has_cursor_anchor) {
-        wl_card_query_mango_cursor(c);
+        const char *ax = getenv("WL_ANCHOR_X");
+        if (ax && ax[0]) {
+            c->cursor_anchor_x = strtod(ax, NULL);
+            c->has_cursor_anchor = true;
+        } else {
+            wl_card_query_mango_cursor(c);
+        }
     }
 
     struct sigaction sa;

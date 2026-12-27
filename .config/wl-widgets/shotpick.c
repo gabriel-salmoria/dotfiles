@@ -325,7 +325,7 @@ static void toggle_recording(void) {
     if (fp) { char b[8] = {0}; if (fgets(b, sizeof(b), fp) && b[0] == '1') rec = true; pclose(fp); }
 
     if (rec) {
-        int rc = system("pkill -INT -x wf-recorder 2>/dev/null; sleep 0.12; pkill -x -RTMIN+9 waybar 2>/dev/null || true");
+        int rc = system("pkill -INT -x wf-recorder 2>/dev/null; sleep 0.12; pkill -x -RTMIN+9 wlbar 2>/dev/null || pkill -x -RTMIN+9 waybar 2>/dev/null || true");
         (void)rc;
         int rc2 = system("notify-send -a Recording -i camera-video -t 2200 'Recording' 'Saved to Videos' 2>/dev/null || true");
         (void)rc2;
@@ -342,8 +342,8 @@ static void toggle_recording(void) {
                "fi; "
                "mkdir -p \"$HOME/Videos\"; "
                "f=\"$HOME/Videos/recording_$(date +%Y-%m-%d_%H-%M-%S).mp4\"; "
-               "wf-recorder -f \"$f\" & rpid=$!; sleep 0.15; pkill -x -RTMIN+9 waybar 2>/dev/null || true; "
-               "wait $rpid; pkill -x -RTMIN+9 waybar 2>/dev/null || true",
+               "wf-recorder -f \"$f\" & rpid=$!; sleep 0.15; pkill -x -RTMIN+9 wlbar 2>/dev/null || pkill -x -RTMIN+9 waybar 2>/dev/null || true; "
+               "wait $rpid; pkill -x -RTMIN+9 wlbar 2>/dev/null || pkill -x -RTMIN+9 waybar 2>/dev/null || true",
                NULL);
         _exit(127);
     }

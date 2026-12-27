@@ -330,10 +330,10 @@ static void write_swayidle_presets(SysState *s) {
 static void toggle_keep_awake(SysState *s) {
     s->keep_awake = !s->keep_awake;
     if (s->keep_awake) {
-        char *av[] = { "sh", "-c", "pkill -x swayidle 2>/dev/null || true; brightnessctl -r >/dev/null 2>&1 || true; pkill -x -RTMIN+9 waybar 2>/dev/null || true", NULL };
+        char *av[] = { "sh", "-c", "pkill -x swayidle 2>/dev/null || true; brightnessctl -r >/dev/null 2>&1 || true; pkill -x -RTMIN+9 wlbar 2>/dev/null || pkill -x -RTMIN+9 waybar 2>/dev/null || true", NULL };
         launch_detached(av);
     } else {
-        char *av[] = { "sh", "-c", "pkill -x swayidle 2>/dev/null || true; setsid swayidle >/dev/null 2>&1 </dev/null & sleep 0.06; pkill -x -RTMIN+9 waybar 2>/dev/null || true", NULL };
+        char *av[] = { "sh", "-c", "pkill -x swayidle 2>/dev/null || true; setsid swayidle >/dev/null 2>&1 </dev/null & sleep 0.06; pkill -x -RTMIN+9 wlbar 2>/dev/null || pkill -x -RTMIN+9 waybar 2>/dev/null || true", NULL };
         launch_detached(av);
     }
 }
@@ -582,7 +582,7 @@ static void activate_item(WlCard *card, SysState *s, int idx) {
         if (strcmp(a, "lock") == 0)          { char *av[] = { "/home/gabs/.local/bin/lockwl", NULL }; launch_detached(av); }
         else if (strcmp(a, "suspend") == 0)  { char *av[] = { "systemctl", "suspend", NULL }; launch_detached(av); }
         else if (strcmp(a, "dnd") == 0) {
-            char *av[] = { "sh", "-c", "makoctl mode -t do-not-disturb && pkill -x -RTMIN+9 waybar 2>/dev/null || true", NULL };
+            char *av[] = { "sh", "-c", "makoctl mode -t do-not-disturb && (pkill -x -RTMIN+9 wlbar || pkill -x -RTMIN+9 waybar) 2>/dev/null || true", NULL };
             run_bg(av);
             s->dnd_on = !s->dnd_on;
             wl_card_redraw(card);
