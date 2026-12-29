@@ -6,9 +6,9 @@
 vt = 1
 
 [initial_session]
-command = "mango"
+command = "/usr/local/bin/mango-session"
 user = "__USER__"
 
 [default_session]
-command = "tuigreet --time --remember --asterisks --cmd mango --theme 'border=white;text=white;prompt=white;time=darkgray;action=white;button=white;container=black;input=white'"
+command = "tuigreet --time --remember --asterisks --cmd /usr/local/bin/mango-session --theme 'border=white;text=white;prompt=white;time=darkgray;action=white;button=white;container=black;input=white'"
 user = "greeter"

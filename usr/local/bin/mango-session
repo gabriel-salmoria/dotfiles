@@ -1,0 +1,5 @@
+#!/bin/sh
+# Clear tty1 and hide cursor before MangoWM takes DRM master so shutdown/reboot/logout
+# never flashes accumulated terminal text during VT handoff.
+printf '\033[2J\033[H\033[?25l'
+exec mango >/dev/null 2>&1

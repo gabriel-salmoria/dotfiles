@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.Notifications
+Exec=/home/gabs/.local/bin/wlnotify
+SystemdService=wlnotify.service

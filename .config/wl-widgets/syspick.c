@@ -183,13 +183,13 @@ static bool read_line_file(const char *path, char *buf, size_t sz) {
     return ok;
 }
 
-static bool read_mako_dnd(void) {
-    FILE *fp = popen("makoctl mode 2>/dev/null", "r");
+static bool read_notify_dnd(void) {
+    FILE *fp = popen("/home/gabs/.local/bin/wlnotifyctl dnd status 2>/dev/null", "r");
     if (!fp) return false;
-    char line[128];
+    char line[32];
     bool dnd = false;
-    while (fgets(line, sizeof(line), fp)) {
-        if (strstr(line, "do-not-disturb")) { dnd = true; break; }
+    if (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "on", 2) == 0) dnd = true;
     }
     pclose(fp);
     return dnd;
@@ -596,7 +596,7 @@ static void activate_item(WlCard *card, SysState *s, int idx) {
         if (strcmp(a, "lock") == 0)          { char *av[] = { "/home/gabs/.local/bin/lockwl", NULL }; launch_detached(av); }
         else if (strcmp(a, "suspend") == 0)  { char *av[] = { "systemctl", "suspend", NULL }; launch_detached(av); }
         else if (strcmp(a, "dnd") == 0) {
-            char *av[] = { "sh", "-c", "makoctl mode -t do-not-disturb && (pkill -x -RTMIN+9 wlbar || pkill -x -RTMIN+9 waybar) 2>/dev/null || true", NULL };
+            char *av[] = { "/home/gabs/.local/bin/wlnotifyctl", "dnd", "toggle", NULL };
             run_bg(av);
             s->dnd_on = !s->dnd_on;
             wl_card_redraw(card);
@@ -697,7 +697,7 @@ static bool try_poke_existing_osd(const char *kind) {
 
 static void cb_before_loop(WlCard *card, void *ud) {
     SysState *s = (SysState *)ud;
-    if (s->mode == MODE_SYSTEM) s->dnd_on = read_mako_dnd();
+    if (s->mode == MODE_SYSTEM) s->dnd_on = read_notify_dnd();
     else if (s->mode == MODE_POWER) read_power_state(s);
     else if (s->mode == MODE_BRIGHTNESS) {
         read_brightness_state(s);

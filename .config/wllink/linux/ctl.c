@@ -61,7 +61,7 @@ static void usage(void) {
             "  pair | pair-stop | disconnect | unpair\n"
             "  mic <on|off> | relay <on|off>\n"
             "  cam <on|off> [w h fps lens torch]\n"
-            "  send <file1> [file2 ...] | clip\n"
+            "  send <file1> [file2 ...] | clip | reload\n"
             "  quit\n");
 }
 
@@ -83,6 +83,8 @@ int main(int argc, char **argv) {
         snprintf(cmd, sizeof(cmd), "UNPAIR\n");
     } else if (strcmp(argv[1], "clip") == 0) {
         snprintf(cmd, sizeof(cmd), "CLIP\n");
+    } else if (strcmp(argv[1], "reload") == 0) {
+        snprintf(cmd, sizeof(cmd), "RELOAD\n");
     } else if (strcmp(argv[1], "quit") == 0) {
         snprintf(cmd, sizeof(cmd), "QUIT\n");
     } else if (strcmp(argv[1], "mic") == 0 && argc >= 3) {

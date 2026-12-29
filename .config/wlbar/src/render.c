@@ -504,14 +504,9 @@ void render_bar(const Renderer *r, cairo_t *cr, int logical_w, int logical_h,
         rx -= BAR_PILL_GAP;
     }
 
-    /* 3g2. Conditional Phone Link pill (completely hidden when disconnected!) */
+    /* 3g2. Conditional Phone Link pill (icon-only on bar; battery stays inside wllinkpick!) */
     if (snap->phone_connected) {
-        char ptxt[32];
-        if (snap->phone_battery >= 0) {
-            snprintf(ptxt, sizeof(ptxt), "\xf3\xb0\x84\x9c %d%%", snap->phone_battery); /* 󰄜 */
-        } else {
-            snprintf(ptxt, sizeof(ptxt), "\xf3\xb0\x84\x9c"); /* 󰄜 */
-        }
+        const char *ptxt = "\xf3\xb0\x84\x9c"; /* 󰄜 */
         double pw = ceil(text_width(r, cr, BAR_FONT_SIZE, true, ptxt)) + pad_x * 2.0;
         rx -= pw;
         draw_simple_pill(r, cr, out_layout, PILL_PHONE, rx, py, pw, ph,

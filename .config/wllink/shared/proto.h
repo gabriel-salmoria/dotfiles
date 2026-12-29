@@ -23,6 +23,7 @@ typedef enum {
     CH_AUDIO_UP   = 0x05, /* Phone Mic -> PC */
     CH_AUDIO_DOWN = 0x06, /* PC AudioRelay -> Phone */
     CH_VIDEO_UP   = 0x07, /* Phone Webcam -> PC */
+    CH_MEDIA      = 0x08, /* On-demand PipeWire mixer + MPRIS media control */
 } WlChannel;
 
 /* Control sub-opcodes (payload[0] on CH_CONTROL) */
@@ -37,7 +38,12 @@ typedef enum {
     CTRL_DISCONNECT  = 0x08, /* Intentional disconnect (stop auto-reconnect, dismiss fg notif) */
     CTRL_UNPAIR      = 0x09, /* Intentional unpair (forget peer, stop service cleanly) */
     CTRL_CAM_CFG     = 0x0A, /* [10-byte CamParams] sync camera presets even while camera is off */
+    CTRL_STREAM_DEMAND = 0x0B, /* [u8 stream_id][u8 active] consumer-driven standby/wake */
+    CTRL_SHORTCUTS   = 0x0C, /* [u8 count][{u8 id, u8 len, char label[len]}...] */
 } CtrlOp;
+
+#define CAP_SHORTCUTS (1U << 5)
+#define CAP_MEDIA     (1U << 6)
 
 typedef enum {
     STREAM_MIC         = 1,
@@ -57,19 +63,39 @@ typedef struct {
 
 /* Input sub-opcodes (payload[0] on CH_INPUT) */
 typedef enum {
+    IN_KEEPALIVE     = 0x00, /* Foreground trackpad Wi-Fi anti-PSM warm packet (0 Wayland calls) */
     IN_PTR_MOVE      = 0x01, /* [i16 dx16][i16 dy16] (1/16 logical px) */
     IN_PTR_BTN       = 0x02, /* [u32 linux_btn][u8 pressed] */
     IN_PTR_SCROLL    = 0x03, /* [i16 dx16][i16 dy16] */
     IN_KEY_EVDEV     = 0x04, /* [u32 keycode][u8 pressed] */
     IN_KEY_UTF8      = 0x05, /* [utf8 bytes...] */
     IN_WS_STEP       = 0x06, /* [i8 delta] */
+    IN_SHORTCUT      = 0x07, /* [u8 shortcut_id] */
 } InputOp;
 
 /* Clipboard mime kinds (payload[0] on CH_CLIPBOARD) */
 typedef enum {
-    CLIP_UTF8 = 0x00,
-    CLIP_PNG  = 0x01,
+    CLIP_UTF8  = 0x00,
+    CLIP_PNG   = 0x01,
+    CLIP_CHUNK = 0x02, /* [u8 inner_kind][u32 total_len][u32 offset][chunk_bytes...] */
 } ClipKind;
+
+/* Media control opcodes (payload[0] on CH_MEDIA) */
+typedef enum {
+    MEDIA_WATCH       = 0x01, /* Phone->PC: [u8 enable] */
+    MEDIA_SINK_VOL    = 0x02, /* Phone->PC: [u8 pct 0..150] */
+    MEDIA_SINK_MUTE   = 0x03, /* Phone->PC: [u8 muted 0|1] */
+    MEDIA_SET_SINK    = 0x04, /* Phone->PC: [u8 sink_idx] */
+    MEDIA_APP_VOL     = 0x05, /* Phone->PC: [u8 app_idx][u8 pct 0..150] */
+    MEDIA_APP_MUTE    = 0x06, /* Phone->PC: [u8 app_idx][u8 muted 0|1] */
+    MEDIA_APP_ROUTE   = 0x07, /* Phone->PC: [u8 app_idx][u8 sink_idx (255=Default)] */
+    MEDIA_PLAYER_CMD  = 0x08, /* Phone->PC: [u8 app_idx][u8 cmd: 0=play_pause,1=prev/0:00,2=next,3=stop] */
+    MEDIA_SRC_VOL     = 0x09, /* Phone->PC: [u8 pct 0..150] (master Input mic volume) */
+    MEDIA_SRC_MUTE    = 0x0A, /* Phone->PC: [u8 muted 0|1] */
+    MEDIA_SET_SRC     = 0x0B, /* Phone->PC: [u8 src_idx] */
+    MEDIA_PLAYER_SEEK = 0x0C, /* Phone->PC: [u8 app_idx][u32 pos_ms] */
+    MEDIA_STATE       = 0x10, /* PC->Phone: binary Output + Apps/MPRIS + Input snapshot */
+} MediaOp;
 
 /* File transfer sub-opcodes (payload[0] on CH_FILE) */
 typedef enum {
@@ -105,6 +131,8 @@ typedef struct {
 /* Reassembles MTU-fragmented H.264 Annex-B video frames */
 typedef struct {
     bool active;
+    bool has_last_fid;
+    uint32_t last_completed_fid;
     uint32_t frame_id;
     uint32_t pts_us;
     uint8_t flags;
@@ -165,7 +193,8 @@ void video_reasm_free(VideoReassembler *vr);
 /* Push one CH_VIDEO_UP payload. Returns:
  *   0 = incomplete, waiting for more fragments
  *   1 = complete frame ready in (*out_data, *out_len)
- *  -1 = frame dropped / invalid (caller may send CTRL_CAM_PLI) */
+ *   2 = complete frame ready, AND a preceding frame/fragment gap occurred
+ *  -1 = frame dropped / invalid (caller should send CTRL_CAM_PLI & wait for IDR) */
 int video_reasm_push(VideoReassembler *vr, const uint8_t *pkt, size_t pkt_len,
                      const uint8_t **out_data, size_t *out_len,
                      uint32_t *out_pts_us, uint8_t *out_flags);

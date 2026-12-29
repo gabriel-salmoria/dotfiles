@@ -43,6 +43,7 @@ class TrackpadView(context: Context) : View(context) {
         val svc = LinkService.instance ?: return true
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                svc.onTrackpadTouchDown()
                 downTime = ev.eventTime
                 maxPointers = 1
                 movedDist = 0f

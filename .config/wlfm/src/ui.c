@@ -1419,7 +1419,14 @@ static void activate_entry(AppUI *ui, int vis_idx) {
         if (ui->chooser.mode == CHOOSER_SAVE) {
             te_set(&ui->save_te, e->name);
             chooser_try_accept(ui);
-        } else if (ui->chooser.mode == CHOOSER_OPEN || ui->chooser.mode == CHOOSER_OPEN_MULTI) {
+        } else if (ui->chooser.mode == CHOOSER_OPEN_MULTI) {
+            if (e->selected) {
+                chooser_try_accept(ui);
+            } else {
+                char *p[1] = { e->full_path };
+                chooser_accept_paths(ui, p, 1);
+            }
+        } else if (ui->chooser.mode == CHOOSER_OPEN) {
             char *p[1] = { e->full_path };
             chooser_accept_paths(ui, p, 1);
         }
@@ -4988,6 +4995,7 @@ static void on_key(WlWin *w, xkb_keysym_t sym, const char *utf8,
     if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
         ui->typeahead[0] = '\0';
         if (ui->is_chooser && ui->chooser.mode == CHOOSER_OPEN_DIR && t->focus_idx < 0) chooser_try_accept(ui);
+        else if (ui->is_chooser && ui->chooser.mode == CHOOSER_OPEN_MULTI && count_selected(t) > 1) chooser_try_accept(ui);
         else activate_entry(ui, t->focus_idx);
         return;
     }

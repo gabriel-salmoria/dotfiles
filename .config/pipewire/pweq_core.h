@@ -598,7 +598,7 @@ static bool save_conf_profiles(const char *path, const EqProfile *profiles, int 
             fprintf(fp, " = ");
             write_escaped_str(fp, prof->match_val);
             if (strcmp(prof->match_key, "api.bluez5.address") == 0) {
-                fprintf(fp, ", \"media.class\" = \"Audio/Sink\"");
+                fprintf(fp, ", \"media.class\" = \"Audio/Sink\", \"api.bluez5.profile\" = \"a2dp-sink\"");
             }
             fprintf(fp, " }\n");
         }

@@ -54,7 +54,7 @@
 
 #define AUDIO_RATE    48000
 #define NUM_BARS      24
-#define MON_RING_CAP  4096
+#define MON_RING_CAP  8192
 #define MAX_MICS      16
 
 typedef struct { double r, g, b, a; } Color;
@@ -151,9 +151,10 @@ typedef struct {
     char target_mic[128]; /* empty = WirePlumber default */
     uint32_t active_target_id;
 
-    /* Ultra-low-latency monitor loopback ring (primed at 320 samps = 6.6 ms, capped at 960 = 20 ms) */
+    /* Adaptive low-latency monitor loopback ring (scales safely to 1024-sample BT A2DP quanta) */
     int16_t mon_ring[MON_RING_CAP];
     size_t mon_rpos, mon_wpos;
+    size_t mon_chunk;
     bool mon_primed;
 
     /* WAV temp file */
@@ -380,12 +381,15 @@ static void on_cap_process(void *ud) {
             }
         }
         if (a->monitor_on) {
+            size_t prime_need = (a->mon_chunk > 320) ? a->mon_chunk : 320;
+            size_t max_q = prime_need * 2U + 512U;
+            if (max_q > MON_RING_CAP - 512U) max_q = MON_RING_CAP - 512U;
             size_t queued = (a->mon_wpos >= a->mon_rpos)
                           ? (a->mon_wpos - a->mon_rpos)
                           : (MON_RING_CAP - a->mon_rpos + a->mon_wpos);
-            /* Hard-cap ring at 20 ms (960 samples) so monitor never drifts into echo! */
-            if (queued > 960) {
-                a->mon_rpos = (a->mon_rpos + (queued - 320)) % MON_RING_CAP;
+            /* Trim excess backlog smoothly without ever trimming below one playback quantum */
+            if (queued > max_q) {
+                a->mon_rpos = (a->mon_rpos + (queued - prime_need)) % MON_RING_CAP;
             }
             for (int i = 0; i < n; i++) {
                 size_t nxt = (a->mon_wpos + 1) % MON_RING_CAP;
@@ -396,7 +400,7 @@ static void on_cap_process(void *ud) {
             queued = (a->mon_wpos >= a->mon_rpos)
                    ? (a->mon_wpos - a->mon_rpos)
                    : (MON_RING_CAP - a->mon_rpos + a->mon_wpos);
-            if (!a->mon_primed && queued >= 320) a->mon_primed = true;
+            if (!a->mon_primed && queued >= prime_need) a->mon_primed = true;
         }
         pthread_mutex_unlock(&a->mu);
     }
@@ -415,6 +419,7 @@ static void on_mon_process(void *ud) {
         if (want > max_f) want = max_f;
 
         pthread_mutex_lock(&a->mu);
+        if (want > 0) a->mon_chunk = (size_t)want;
         if (!a->mon_primed || !a->monitor_on) {
             memset(dst, 0, (size_t)want * 2U * sizeof(int16_t));
         } else {
@@ -461,11 +466,10 @@ static void connect_capture_locked(App *a, const char *target_node) {
     struct pw_properties *props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Audio",
         PW_KEY_MEDIA_CATEGORY, "Capture",
-        PW_KEY_MEDIA_ROLE, "Communication",
+        PW_KEY_MEDIA_ROLE, "Production",
         PW_KEY_MEDIA_CLASS, "Stream/Input/Audio",
         PW_KEY_NODE_NAME, "wlrec_capture",
         PW_KEY_NODE_DESCRIPTION, "Voice Recorder",
-        PW_KEY_NODE_LATENCY, "256/48000",
         PW_KEY_STREAM_DONT_REMIX, "false",
         "stream.restore-target", "false",
         "node.dont-fallback", "false",
@@ -534,7 +538,6 @@ static void set_monitor(App *a, bool enable) {
             PW_KEY_MEDIA_ROLE, "Production",
             PW_KEY_NODE_NAME, "wlrec_monitor",
             PW_KEY_NODE_DESCRIPTION, "Voice Recorder Monitor",
-            PW_KEY_NODE_LATENCY, "256/48000",
             NULL);
         a->mon_stream = pw_stream_new(a->pw_core, "wlrec-monitor", props);
         if (a->mon_stream) {
@@ -560,6 +563,7 @@ static void set_monitor(App *a, bool enable) {
                                   params, 2) == 0) {
                 pthread_mutex_lock(&a->mu);
                 a->mon_rpos = a->mon_wpos = 0;
+                a->mon_chunk = 512;
                 a->mon_primed = false;
                 a->monitor_on = true;
                 pthread_mutex_unlock(&a->mu);

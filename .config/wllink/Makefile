@@ -3,10 +3,11 @@ SCANNER  := wayland-scanner
 WL_PROTO := /usr/share/wayland-protocols
 WLL_DIR  := /home/gabs/dotfiles/.config/wl-widgets
 
-DAEMON_CFLAGS := $(shell pkg-config --cflags wayland-client libsodium opus libpipewire-0.3 xkbcommon)
-DAEMON_LIBS   := $(shell pkg-config --libs   wayland-client libsodium opus libpipewire-0.3 xkbcommon) -lm -lpthread
+V4L2_LB_INC   := $(firstword $(wildcard /usr/src/v4l2loopback-*))
+DAEMON_CFLAGS := $(shell pkg-config --cflags wayland-client libsodium opus libpipewire-0.3 xkbcommon libsystemd) $(if $(V4L2_LB_INC),-I$(V4L2_LB_INC))
+DAEMON_LIBS   := $(shell pkg-config --libs   wayland-client libsodium opus libpipewire-0.3 xkbcommon libsystemd) -lm -lpthread
 
-CAM_CFLAGS    := $(shell pkg-config --cflags libavcodec libavutil libswscale) -I/usr/src/v4l2loopback-0.15.4
+CAM_CFLAGS    := $(shell pkg-config --cflags libavcodec libavutil libswscale)
 CAM_LIBS      := $(shell pkg-config --libs   libavcodec libavutil libswscale) -lpthread
 
 PICK_CFLAGS := $(shell pkg-config --cflags wayland-client wayland-cursor cairo-ft freetype2 xkbcommon) -I$(WLL_DIR)
@@ -42,7 +43,7 @@ P_PROTO_SRCS := \
 	$(BUILD)/fractional-scale-v1-client-protocol.c
 
 SHARED_SRCS := shared/proto.c shared/noise.c
-DAEMON_SRCS := linux/main.c linux/wl_in.c linux/files.c linux/audio_pw.c linux/video_proxy.c
+DAEMON_SRCS := linux/main.c linux/wl_in.c linux/files.c linux/audio_pw.c linux/video_proxy.c linux/media.c
 CAM_SRCS    := linux/cam_worker.c linux/video_v4l.c
 PICK_SRCS   := linux/wllinkpick.c linux/qr.c
 

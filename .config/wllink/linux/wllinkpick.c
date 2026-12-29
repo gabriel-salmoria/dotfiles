@@ -217,9 +217,8 @@ static void send_files_chooser(void) {
         pid_t p2 = fork();
         if (p2 == 0) {
             execlp("sh", "sh", "-c",
-                   "files=\"$(\"$HOME/.local/bin/wlfm\" --chooser multi --title 'Send to Phone' --accept 'Send' 2>/dev/null)\"; "
-                   "[ -n \"$files\" ] && printf '%s\\n' \"$files\" | while IFS= read -r f; do "
-                   "[ -n \"$f\" ] && \"$HOME/.local/bin/wllink-ctl\" send \"$f\"; done",
+                   "\"$HOME/.local/bin/wlfm\" --chooser multi --null --title 'Send to Phone' --accept 'Send' 2>/dev/null "
+                   "| xargs -0 -r \"$HOME/.local/bin/wllink-ctl\" send",
                    (char *)NULL);
             _exit(127);
         }
@@ -438,11 +437,11 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
         WlColor lcol = sw_vals[i] ? t->fg_bright : (s->hov_sw == i ? t->fg_bright : t->fg);
         wl_draw_text(card, cr, SW_LABELS[i], x, cy, 12.5, false, lcol, WL_ALIGN_LEFT);
 
-        /* Quiet inline Torch icon next to Phone Camera switch when camera is active on Back lens */
+        /* Quiet inline Flashlight icon next to Phone Camera switch when camera is active on Back lens */
         if (i == 1 && s->st.cam && s->st.cam_lens == 0) {
             s->torch_x = s->sw_x - 30.0;
             s->torch_y = cy - 12.0;
-            wl_draw_icon_btn(card, cr, "󰛨", s->torch_x, s->torch_y, 24.0, 13.0,
+            wl_draw_icon_btn(card, cr, "\xf3\xb0\x89\x81", s->torch_x, s->torch_y, 24.0, 13.0,
                              s->hov_torch, s->st.cam_torch != 0);
         } else if (i == 1) {
             s->torch_x = -100.0;

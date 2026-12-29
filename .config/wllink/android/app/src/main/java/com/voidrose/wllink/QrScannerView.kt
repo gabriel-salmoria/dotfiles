@@ -3,17 +3,20 @@ package com.voidrose.wllink
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import com.google.zxing.*
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 class QrScannerView(
     context: Context,
@@ -28,19 +31,59 @@ class QrScannerView(
     private var session: CameraCaptureSession? = null
     private var imgReader: ImageReader? = null
     private var lastScanMs = 0L
+    private var previewSize = Size(640, 480)
+    private var sensorOrientation = 90
 
     init {
         surfaceTextureListener = object : SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                configureTransform(w, h)
                 if (running.get()) openCamera(st)
             }
-            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                configureTransform(w, h)
+            }
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                 stopCamera()
                 return true
             }
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
         }
+    }
+
+    private fun configureTransform(viewW: Int, viewH: Int) {
+        if (viewW <= 0 || viewH <= 0) return
+        val rot = display?.rotation ?: Surface.ROTATION_0
+        val dispDeg = when (rot) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val swapped = ((sensorOrientation - dispDeg + 360) % 180) == 90
+        val uprightW = if (swapped) previewSize.height.toFloat() else previewSize.width.toFloat()
+        val uprightH = if (swapped) previewSize.width.toFloat() else previewSize.height.toFloat()
+        if (uprightW <= 0f || uprightH <= 0f) return
+
+        val matrix = Matrix()
+        val cx = viewW * 0.5f
+        val cy = viewH * 0.5f
+        if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) {
+            matrix.postRotate(90f * (rot - 2), cx, cy)
+            val lViewRatio = viewH.toFloat() / viewW.toFloat()
+            val lBufRatio = previewSize.width.toFloat() / previewSize.height.toFloat()
+            val lsx = if (lViewRatio > lBufRatio) 1f else lBufRatio / lViewRatio
+            val lsy = if (lViewRatio > lBufRatio) lViewRatio / lBufRatio else 1f
+            matrix.postScale(lsx, lsy, cx, cy)
+        } else {
+            if (rot == Surface.ROTATION_180) matrix.postRotate(180f, cx, cy)
+            val viewRatio = viewW.toFloat() / viewH.toFloat()
+            val bufRatio = uprightW / uprightH
+            val sx = if (viewRatio > bufRatio) 1f else bufRatio / viewRatio
+            val sy = if (viewRatio > bufRatio) viewRatio / bufRatio else 1f
+            matrix.postScale(sx, sy, cx, cy)
+        }
+        setTransform(matrix)
     }
 
     fun startScanning() {
@@ -62,6 +105,20 @@ class QrScannerView(
             cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) ==
                 CameraCharacteristics.LENS_FACING_BACK
         } ?: cm.cameraIdList.firstOrNull() ?: return
+
+        val chars = cm.getCameraCharacteristics(camId)
+        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val choices = map?.getOutputSizes(SurfaceTexture::class.java)
+        previewSize = choices
+            ?.filter {
+                it.width in 640..1280 && it.height in 480..960 &&
+                    abs(it.width.toFloat() / it.height.toFloat() - 4f / 3f) < 0.08f
+            }
+            ?.maxByOrNull { it.width * it.height }
+            ?: choices?.filter { it.width <= 1280 && it.height <= 960 }?.maxByOrNull { it.width * it.height }
+            ?: Size(640, 480)
+        post { configureTransform(width, height) }
 
         val ht = HandlerThread("wllink-qr").apply { start() }
         val h = Handler(ht.looper)
@@ -102,7 +159,7 @@ class QrScannerView(
         }, h)
         imgReader = ir
 
-        st.setDefaultBufferSize(640, 480)
+        st.setDefaultBufferSize(previewSize.width, previewSize.height)
         val previewSurface = Surface(st)
         try {
             cm.openCamera(camId, object : CameraDevice.StateCallback() {

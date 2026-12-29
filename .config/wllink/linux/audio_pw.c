@@ -1,14 +1,18 @@
 #define _GNU_SOURCE
 #include "audio_pw.h"
+#include <errno.h>
 #include <opus/opus.h>
 #include <pipewire/pipewire.h>
 #include <pthread.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/buffers.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <time.h>
+#include <unistd.h>
 
 #define AUDIO_RATE        48000
 #define AUDIO_FRAME_SAMPS 480    /* 10 ms @ 48 kHz */
@@ -20,6 +24,7 @@ typedef struct {
     uint32_t port_id;
     uint32_t node_id;
     bool is_in;
+    uint8_t ch; /* 0=other/mono, 1=FL, 2=FR */
 } SeenPort;
 
 struct AudioPw {
@@ -30,9 +35,15 @@ struct AudioPw {
     struct pw_thread_loop *loop;
     struct pw_context *ctx;
     struct pw_core *core;
+    struct spa_hook core_hook;
+    _Atomic bool pw_lost;
+    bool want_mic_recover;
+    bool want_relay_recover;
 
     /* Phone Mic (Phone -> PC virtual microphone via PipeWire null-audio-sink adapter + passive feeder) */
     bool mic_active;
+    int mic_ev_fd;
+    _Atomic bool mic_consumer;
     struct pw_registry *mic_reg;
     struct spa_hook mic_reg_hook;
     struct pw_proxy *mic_vnode;
@@ -52,10 +63,23 @@ struct AudioPw {
     uint32_t mic_wpos;
     bool mic_primed;
 
-    /* AudioRelay (PC -> Phone speaker stream) */
+    /* AudioRelay (PC -> Phone virtual speaker sink via null-audio-sink adapter + passive stereo reader) */
     bool relay_active;
+    int relay_ev_fd;
+    _Atomic bool relay_has_audio;
+    int relay_silent_frames;
+    struct pw_registry *relay_reg;
+    struct spa_hook relay_reg_hook;
+    struct pw_proxy *relay_vnode;
+    struct spa_hook relay_vnode_hook;
+    struct pw_proxy *relay_link_fl;
+    struct pw_proxy *relay_link_fr;
     struct pw_stream *relay_stream;
     struct spa_hook relay_listener;
+    uint32_t relay_vnode_id;
+    uint32_t relay_reader_id;
+    SeenPort relay_ports[MAX_SEEN_PORTS];
+    int n_relay_ports;
     OpusEncoder *relay_enc;
     int16_t relay_acc[RELAY_ACC_CAP * 2];
     int relay_acc_frames;
@@ -110,6 +134,13 @@ static void try_link_mic_locked(AudioPw *a) {
                                         PW_TYPE_INTERFACE_Link, PW_VERSION_LINK,
                                         &lp->dict, 0);
     pw_properties_free(lp);
+    if (a->mic_link && a->mic_reg) {
+        /* Unsubscribe global registry once linked -> 0.0 idle PipeWire thread wakeups! */
+        spa_hook_remove(&a->mic_reg_hook);
+        pw_proxy_destroy((struct pw_proxy *)a->mic_reg);
+        a->mic_reg = NULL;
+        a->n_seen_ports = 0;
+    }
 }
 
 static void on_mic_vnode_bound(void *ud, uint32_t global_id) {
@@ -167,6 +198,15 @@ static const struct pw_registry_events mic_reg_events = {
 
 /* ---------- Phone Mic PipeWire Process Callback ---------- */
 
+static void notify_mic_consumer(AudioPw *a, bool active) {
+    bool prev = atomic_exchange(&a->mic_consumer, active);
+    if (prev != active && a->mic_ev_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t w = write(a->mic_ev_fd, &one, sizeof(one));
+        (void)w;
+    }
+}
+
 static void on_mic_state_changed(void *ud, enum pw_stream_state old,
                                  enum pw_stream_state state, const char *err) {
     (void)old; (void)err;
@@ -178,6 +218,15 @@ static void on_mic_state_changed(void *ud, enum pw_stream_state old,
             try_link_mic_locked(a);
         }
     }
+    bool streaming = (state == PW_STREAM_STATE_STREAMING);
+    if (!streaming) {
+        /* Flush stale buffered PCM so the next consumer starts cleanly without old audio */
+        pthread_mutex_lock(&a->mic_mu);
+        a->mic_rpos = a->mic_wpos = 0;
+        a->mic_primed = false;
+        pthread_mutex_unlock(&a->mic_mu);
+    }
+    notify_mic_consumer(a, streaming);
 }
 
 static void on_mic_process(void *ud) {
@@ -231,7 +280,165 @@ static const struct pw_stream_events mic_stream_events = {
     .process = on_mic_process,
 };
 
+/* ---------- Phone Speaker (AudioRelay) Adapter Stereo Linker ---------- */
+
+static uint8_t parse_port_channel(const struct spa_dict *props) {
+    const char *ch = spa_dict_lookup(props, PW_KEY_AUDIO_CHANNEL);
+    if (!ch) ch = spa_dict_lookup(props, PW_KEY_PORT_NAME);
+    if (!ch) return 0;
+    if (strcmp(ch, "FL") == 0 || strstr(ch, "_FL") != NULL) return 1;
+    if (strcmp(ch, "FR") == 0 || strstr(ch, "_FR") != NULL) return 2;
+    return 0;
+}
+
+static struct pw_proxy *create_passive_link(struct pw_core *core,
+                                            uint32_t out_node, uint32_t out_port,
+                                            uint32_t in_node, uint32_t in_port) {
+    char on[16], op[16], in_n[16], ip[16];
+    snprintf(on, sizeof(on), "%u", out_node);
+    snprintf(op, sizeof(op), "%u", out_port);
+    snprintf(in_n, sizeof(in_n), "%u", in_node);
+    snprintf(ip, sizeof(ip), "%u", in_port);
+    struct pw_properties *lp = pw_properties_new(
+        PW_KEY_LINK_OUTPUT_NODE, on,
+        PW_KEY_LINK_OUTPUT_PORT, op,
+        PW_KEY_LINK_INPUT_NODE, in_n,
+        PW_KEY_LINK_INPUT_PORT, ip,
+        PW_KEY_LINK_PASSIVE, "true",
+        NULL);
+    struct pw_proxy *link = pw_core_create_object(core, "link-factory",
+                                                  PW_TYPE_INTERFACE_Link, PW_VERSION_LINK,
+                                                  &lp->dict, 0);
+    pw_properties_free(lp);
+    return link;
+}
+
+static void try_link_relay_locked(AudioPw *a) {
+    if (!a || !a->core || (a->relay_link_fl && a->relay_link_fr)) return;
+    if (a->relay_vnode && a->relay_vnode_id == PW_ID_ANY) {
+        uint32_t bid = pw_proxy_get_bound_id(a->relay_vnode);
+        if (bid != PW_ID_ANY) a->relay_vnode_id = bid;
+    }
+    if (a->relay_stream && a->relay_reader_id == PW_ID_ANY) {
+        uint32_t nid = pw_stream_get_node_id(a->relay_stream);
+        if (nid != PW_ID_ANY) a->relay_reader_id = nid;
+    }
+    if (a->relay_vnode_id == PW_ID_ANY || a->relay_reader_id == PW_ID_ANY) return;
+
+    uint32_t v_out_fl = PW_ID_ANY, v_out_fr = PW_ID_ANY;
+    uint32_t r_in_fl  = PW_ID_ANY, r_in_fr  = PW_ID_ANY;
+    for (int i = 0; i < a->n_relay_ports; i++) {
+        const SeenPort *sp = &a->relay_ports[i];
+        if (sp->node_id == a->relay_vnode_id && !sp->is_in) {
+            if (sp->ch == 1) v_out_fl = sp->port_id;
+            else if (sp->ch == 2) v_out_fr = sp->port_id;
+        } else if (sp->node_id == a->relay_reader_id && sp->is_in) {
+            if (sp->ch == 1) r_in_fl = sp->port_id;
+            else if (sp->ch == 2) r_in_fr = sp->port_id;
+        }
+    }
+    if (!a->relay_link_fl && v_out_fl != PW_ID_ANY && r_in_fl != PW_ID_ANY) {
+        a->relay_link_fl = create_passive_link(a->core, a->relay_vnode_id, v_out_fl,
+                                               a->relay_reader_id, r_in_fl);
+    }
+    if (!a->relay_link_fr && v_out_fr != PW_ID_ANY && r_in_fr != PW_ID_ANY) {
+        a->relay_link_fr = create_passive_link(a->core, a->relay_vnode_id, v_out_fr,
+                                               a->relay_reader_id, r_in_fr);
+    }
+    if (a->relay_link_fl && a->relay_link_fr && a->relay_reg) {
+        /* Unsubscribe global registry once stereo passive links are bound -> 0.0 idle wakeups! */
+        spa_hook_remove(&a->relay_reg_hook);
+        pw_proxy_destroy((struct pw_proxy *)a->relay_reg);
+        a->relay_reg = NULL;
+        a->n_relay_ports = 0;
+    }
+}
+
+static void on_relay_vnode_bound(void *ud, uint32_t global_id) {
+    AudioPw *a = ud;
+    a->relay_vnode_id = global_id;
+    try_link_relay_locked(a);
+}
+
+static const struct pw_proxy_events relay_vnode_events = {
+    PW_VERSION_PROXY_EVENTS,
+    .bound = on_relay_vnode_bound,
+};
+
+static void on_relay_reg_global(void *ud, uint32_t id, uint32_t perms, const char *type,
+                                uint32_t ver, const struct spa_dict *props) {
+    (void)perms; (void)ver;
+    AudioPw *a = ud;
+    if (!props || !type || strcmp(type, PW_TYPE_INTERFACE_Port) != 0) return;
+    const char *nid_s = spa_dict_lookup(props, PW_KEY_NODE_ID);
+    const char *dir = spa_dict_lookup(props, PW_KEY_PORT_DIRECTION);
+    if (!nid_s || !dir) return;
+    uint32_t nid = (uint32_t)strtoul(nid_s, NULL, 10);
+    if (a->relay_vnode_id != PW_ID_ANY && a->relay_reader_id != PW_ID_ANY &&
+        nid != a->relay_vnode_id && nid != a->relay_reader_id) {
+        return;
+    }
+    SeenPort sp = {
+        .port_id = id,
+        .node_id = nid,
+        .is_in = (strcmp(dir, "in") == 0),
+        .ch = parse_port_channel(props),
+    };
+    if (a->n_relay_ports < MAX_SEEN_PORTS) {
+        a->relay_ports[a->n_relay_ports++] = sp;
+    } else {
+        memmove(&a->relay_ports[0], &a->relay_ports[1], (MAX_SEEN_PORTS - 1) * sizeof(SeenPort));
+        a->relay_ports[MAX_SEEN_PORTS - 1] = sp;
+    }
+    try_link_relay_locked(a);
+}
+
+static void on_relay_reg_remove(void *ud, uint32_t id) {
+    AudioPw *a = ud;
+    for (int i = 0; i < a->n_relay_ports; i++) {
+        if (a->relay_ports[i].port_id == id) {
+            memmove(&a->relay_ports[i], &a->relay_ports[i + 1],
+                    (size_t)(a->n_relay_ports - 1 - i) * sizeof(SeenPort));
+            a->n_relay_ports--;
+            break;
+        }
+    }
+}
+
+static const struct pw_registry_events relay_reg_events = {
+    PW_VERSION_REGISTRY_EVENTS,
+    .global = on_relay_reg_global,
+    .global_remove = on_relay_reg_remove,
+};
+
 /* ---------- AudioRelay (PC -> Phone) PipeWire Capture Callback ---------- */
+
+static void notify_relay_audio(AudioPw *a, bool active) {
+    bool prev = atomic_exchange(&a->relay_has_audio, active);
+    if (prev != active && a->relay_ev_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t w = write(a->relay_ev_fd, &one, sizeof(one));
+        (void)w;
+    }
+}
+
+static void on_relay_state_changed(void *ud, enum pw_stream_state old,
+                                   enum pw_stream_state state, const char *err) {
+    (void)old; (void)err;
+    AudioPw *a = ud;
+    if ((state == PW_STREAM_STATE_PAUSED || state == PW_STREAM_STATE_STREAMING) && a->relay_stream) {
+        uint32_t nid = pw_stream_get_node_id(a->relay_stream);
+        if (nid != PW_ID_ANY) {
+            a->relay_reader_id = nid;
+            try_link_relay_locked(a);
+        }
+    }
+    if (state != PW_STREAM_STATE_STREAMING) {
+        a->relay_acc_frames = 0;
+        a->relay_silent_frames = 150;
+        notify_relay_audio(a, false);
+    }
+}
 
 static void on_relay_process(void *ud) {
     AudioPw *a = ud;
@@ -256,14 +463,31 @@ static void on_relay_process(void *ud) {
             pos += take;
 
             while (a->relay_acc_frames >= AUDIO_FRAME_SAMPS) {
-                uint8_t pkt[AUDIO_HDR_SIZE + 512];
-                opus_int32 n = opus_encode(a->relay_enc, a->relay_acc, AUDIO_FRAME_SAMPS,
-                                           pkt + AUDIO_HDR_SIZE, 512);
-                if (n > 0) {
-                    wl_put_u32(pkt + 0, a->relay_seq++);
-                    wl_put_u32(pkt + 4, now_ms_u32());
-                    pkt[8] = AUDIO_FLAG_STEREO;
-                    a->relay_cb(a->ud, pkt, AUDIO_HDR_SIZE + (size_t)n);
+                /* Noise-floor silence gate (-72 dBFS = |sample| <= 8): ignores PipeWire/EQ
+                 * float->S16 dither and enters 0-packet standby after 1.5 s of silence! */
+                bool nonzero = false;
+                for (int i = 0; i < AUDIO_FRAME_SAMPS * 2; i++) {
+                    int v = a->relay_acc[i];
+                    if (v > 8 || v < -8) { nonzero = true; break; }
+                }
+                if (nonzero) {
+                    a->relay_silent_frames = 0;
+                    notify_relay_audio(a, true);
+                } else if (a->relay_silent_frames < 150) {
+                    a->relay_silent_frames++;
+                    if (a->relay_silent_frames >= 150) notify_relay_audio(a, false);
+                }
+
+                if (a->relay_silent_frames < 150) {
+                    uint8_t pkt[AUDIO_HDR_SIZE + 512];
+                    opus_int32 n = opus_encode(a->relay_enc, a->relay_acc, AUDIO_FRAME_SAMPS,
+                                               pkt + AUDIO_HDR_SIZE, 512);
+                    if (n > 0) {
+                        wl_put_u32(pkt + 0, a->relay_seq++);
+                        wl_put_u32(pkt + 4, now_ms_u32());
+                        pkt[8] = AUDIO_FLAG_STEREO;
+                        a->relay_cb(a->ud, pkt, AUDIO_HDR_SIZE + (size_t)n);
+                    }
                 }
                 int rem = a->relay_acc_frames - AUDIO_FRAME_SAMPS;
                 if (rem > 0) {
@@ -279,10 +503,29 @@ static void on_relay_process(void *ud) {
 
 static const struct pw_stream_events relay_stream_events = {
     PW_VERSION_STREAM_EVENTS,
+    .state_changed = on_relay_state_changed,
     .process = on_relay_process,
 };
 
 /* ---------- On-Demand PipeWire Thread Loop Lifecycle (0 Idle Threads!) ---------- */
+
+static void on_core_error(void *ud, uint32_t id, int seq, int res, const char *message) {
+    (void)seq; (void)message;
+    AudioPw *a = ud;
+    if (id == PW_ID_CORE && (res == -EPIPE || res == -ECONNRESET || res == -ESHUTDOWN)) {
+        atomic_store(&a->pw_lost, true);
+        if (a->mic_ev_fd >= 0) {
+            uint64_t one = 1;
+            ssize_t w = write(a->mic_ev_fd, &one, sizeof(one));
+            (void)w;
+        }
+    }
+}
+
+static const struct pw_core_events core_events = {
+    PW_VERSION_CORE_EVENTS,
+    .error = on_core_error,
+};
 
 static bool ensure_loop(AudioPw *a) {
     if (a->loop && a->core) return true;
@@ -300,6 +543,10 @@ static bool ensure_loop(AudioPw *a) {
     pw_thread_loop_lock(a->loop);
     a->ctx = pw_context_new(pw_thread_loop_get_loop(a->loop), NULL, 0);
     if (a->ctx) a->core = pw_context_connect(a->ctx, NULL, 0);
+    if (a->core) {
+        memset(&a->core_hook, 0, sizeof(a->core_hook));
+        pw_core_add_listener(a->core, &a->core_hook, &core_events, a);
+    }
     pw_thread_loop_unlock(a->loop);
     if (!a->core) {
         pw_thread_loop_lock(a->loop);
@@ -316,7 +563,11 @@ static bool ensure_loop(AudioPw *a) {
 static void maybe_stop_loop(AudioPw *a) {
     if (!a->loop || a->mic_active || a->relay_active) return;
     pw_thread_loop_lock(a->loop);
-    if (a->core) { pw_core_disconnect(a->core); a->core = NULL; }
+    if (a->core) {
+        spa_hook_remove(&a->core_hook);
+        pw_core_disconnect(a->core);
+        a->core = NULL;
+    }
     if (a->ctx)  { pw_context_destroy(a->ctx); a->ctx = NULL; }
     pw_thread_loop_unlock(a->loop);
     pw_thread_loop_stop(a->loop);
@@ -333,6 +584,13 @@ AudioPw *audio_pw_create(AudioRelaySendCb relay_cb, void *ud) {
     a->ud = ud;
     a->mic_vnode_id = PW_ID_ANY;
     a->mic_feeder_id = PW_ID_ANY;
+    a->relay_vnode_id = PW_ID_ANY;
+    a->relay_reader_id = PW_ID_ANY;
+    a->mic_ev_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    atomic_init(&a->mic_consumer, false);
+    a->relay_ev_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    atomic_init(&a->relay_has_audio, false);
+    atomic_init(&a->pw_lost, false);
     pthread_mutex_init(&a->mic_mu, NULL);
     return a;
 }
@@ -341,6 +599,14 @@ void audio_pw_destroy(AudioPw *a) {
     if (!a) return;
     audio_pw_set_mic(a, false);
     audio_pw_set_relay(a, false);
+    if (a->mic_ev_fd >= 0) {
+        close(a->mic_ev_fd);
+        a->mic_ev_fd = -1;
+    }
+    if (a->relay_ev_fd >= 0) {
+        close(a->relay_ev_fd);
+        a->relay_ev_fd = -1;
+    }
     pthread_mutex_destroy(&a->mic_mu);
     if (a->pw_inited) pw_deinit();
     free(a);
@@ -370,10 +636,12 @@ static void teardown_mic_locked(AudioPw *a) {
     a->mic_feeder_id = PW_ID_ANY;
     a->n_seen_ports = 0;
     a->mic_active = false;
+    atomic_store(&a->mic_consumer, false);
 }
 
 bool audio_pw_set_mic(AudioPw *a, bool enable) {
     if (!a) return false;
+    if (!enable) a->want_mic_recover = false;
     if (enable == a->mic_active) return true;
 
     if (!enable) {
@@ -438,6 +706,8 @@ bool audio_pw_set_mic(AudioPw *a, bool enable) {
         SPA_KEY_AUDIO_POSITION, "[MONO]",
         "monitor.channel-volumes", "true",
         "monitor.passthrough", "true",
+        "node.pause-on-idle", "true",
+        "session.suspend-timeout-seconds", "1",
         PW_KEY_PRIORITY_SESSION, "1500",
         "device.icon-name", "phone",
         NULL);
@@ -515,21 +785,54 @@ bool audio_pw_set_mic(AudioPw *a, bool enable) {
     return true;
 }
 
+static void teardown_relay_locked(AudioPw *a) {
+    if (a->relay_link_fl) {
+        pw_proxy_destroy(a->relay_link_fl);
+        a->relay_link_fl = NULL;
+    }
+    if (a->relay_link_fr) {
+        pw_proxy_destroy(a->relay_link_fr);
+        a->relay_link_fr = NULL;
+    }
+    if (a->relay_stream) {
+        spa_hook_remove(&a->relay_listener);
+        pw_stream_destroy(a->relay_stream);
+        a->relay_stream = NULL;
+    }
+    if (a->relay_vnode) {
+        spa_hook_remove(&a->relay_vnode_hook);
+        pw_proxy_destroy(a->relay_vnode);
+        a->relay_vnode = NULL;
+    }
+    if (a->relay_reg) {
+        spa_hook_remove(&a->relay_reg_hook);
+        pw_proxy_destroy((struct pw_proxy *)a->relay_reg);
+        a->relay_reg = NULL;
+    }
+    a->relay_vnode_id = PW_ID_ANY;
+    a->relay_reader_id = PW_ID_ANY;
+    a->n_relay_ports = 0;
+    a->relay_active = false;
+    atomic_store(&a->relay_has_audio, false);
+}
+
 bool audio_pw_set_relay(AudioPw *a, bool enable) {
     if (!a) return false;
+    if (!enable) a->want_relay_recover = false;
     if (enable == a->relay_active) return true;
 
     if (!enable) {
-        if (a->loop) pw_thread_loop_lock(a->loop);
-        if (a->relay_stream) {
-            spa_hook_remove(&a->relay_listener);
-            pw_stream_destroy(a->relay_stream);
-            a->relay_stream = NULL;
+        if (a->loop) {
+            pw_thread_loop_lock(a->loop);
+            teardown_relay_locked(a);
+            pw_thread_loop_unlock(a->loop);
+        } else {
+            a->relay_active = false;
+            atomic_store(&a->relay_has_audio, false);
         }
-        a->relay_active = false;
-        if (a->loop) pw_thread_loop_unlock(a->loop);
         if (a->relay_enc) { opus_encoder_destroy(a->relay_enc); a->relay_enc = NULL; }
         a->relay_acc_frames = 0;
+        a->relay_silent_frames = 0;
         maybe_stop_loop(a);
         return true;
     }
@@ -547,20 +850,73 @@ bool audio_pw_set_relay(AudioPw *a, bool enable) {
     }
     a->relay_enc = enc;
     a->relay_acc_frames = 0;
+    a->relay_silent_frames = 150; /* start in silent standby until audio actually plays into Phone Speaker */
     a->relay_seq = 0;
+    atomic_store(&a->relay_has_audio, false);
 
     pw_thread_loop_lock(a->loop);
-    struct pw_properties *props = pw_properties_new(
+    a->relay_vnode_id = PW_ID_ANY;
+    a->relay_reader_id = PW_ID_ANY;
+    a->n_relay_ports = 0;
+
+    a->relay_reg = pw_core_get_registry(a->core, PW_VERSION_REGISTRY, 0);
+    if (!a->relay_reg) {
+        teardown_relay_locked(a);
+        pw_thread_loop_unlock(a->loop);
+        opus_encoder_destroy(a->relay_enc);
+        a->relay_enc = NULL;
+        maybe_stop_loop(a);
+        return false;
+    }
+    memset(&a->relay_reg_hook, 0, sizeof(a->relay_reg_hook));
+    pw_registry_add_listener(a->relay_reg, &a->relay_reg_hook, &relay_reg_events, a);
+
+    /* Real selectable PipeWire Audio/Sink ("Phone Speaker") visible in audiopick & pweq!
+     * priority.session=800 keeps headphones/laptop speakers default until user selects it;
+     * monitor.channel-volumes=true applies native PipeWire volume & mute; pause-on-idle=true -> 0% idle CPU. */
+    struct pw_properties *nprops = pw_properties_new(
+        "factory.name", "support.null-audio-sink",
+        PW_KEY_NODE_NAME, "wllink_phone_speaker",
+        PW_KEY_NODE_DESCRIPTION, "Phone Speaker",
+        PW_KEY_MEDIA_CLASS, "Audio/Sink",
+        PW_KEY_AUDIO_CHANNELS, "2",
+        SPA_KEY_AUDIO_POSITION, "[FL FR]",
+        "monitor.channel-volumes", "true",
+        "node.pause-on-idle", "true",
+        "session.suspend-timeout-seconds", "1",
+        PW_KEY_PRIORITY_SESSION, "800",
+        "device.icon-name", "phone",
+        NULL);
+    a->relay_vnode = pw_core_create_object(a->core, "adapter",
+                                           PW_TYPE_INTERFACE_Node, PW_VERSION_NODE,
+                                           &nprops->dict, 0);
+    pw_properties_free(nprops);
+    if (!a->relay_vnode) {
+        teardown_relay_locked(a);
+        pw_thread_loop_unlock(a->loop);
+        opus_encoder_destroy(a->relay_enc);
+        a->relay_enc = NULL;
+        maybe_stop_loop(a);
+        return false;
+    }
+    memset(&a->relay_vnode_hook, 0, sizeof(a->relay_vnode_hook));
+    pw_proxy_add_listener(a->relay_vnode, &a->relay_vnode_hook, &relay_vnode_events, a);
+
+    /* Passive hidden stereo reader linked exclusively to wllink_phone_speaker:monitor_FL/FR
+     * (NO AUTOCONNECT -> never touches laptop speakers/Bluetooth; node.virtual=true -> hidden from mixers!) */
+    struct pw_properties *sprops = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Audio",
         PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_MEDIA_ROLE, "Music",
-        PW_KEY_STREAM_CAPTURE_SINK, "true",
-        PW_KEY_NODE_NAME, "wllink_audio_relay",
-        PW_KEY_NODE_DESCRIPTION, "Phone Audio Relay",
+        PW_KEY_NODE_NAME, "wllink_phone_speaker_out",
+        PW_KEY_NODE_DESCRIPTION, "Phone Speaker Reader",
+        PW_KEY_NODE_VIRTUAL, "true",
+        PW_KEY_NODE_PASSIVE, "true",
         PW_KEY_NODE_LATENCY, "480/48000",
         NULL);
-    a->relay_stream = pw_stream_new(a->core, "Phone Audio Relay", props);
+    a->relay_stream = pw_stream_new(a->core, "wllink_phone_speaker_out", sprops);
     if (!a->relay_stream) {
+        teardown_relay_locked(a);
         pw_thread_loop_unlock(a->loop);
         opus_encoder_destroy(a->relay_enc);
         a->relay_enc = NULL;
@@ -570,22 +926,24 @@ bool audio_pw_set_relay(AudioPw *a, bool enable) {
     memset(&a->relay_listener, 0, sizeof(a->relay_listener));
     pw_stream_add_listener(a->relay_stream, &a->relay_listener, &relay_stream_events, a);
 
-    uint8_t pbuf[256];
+    uint8_t pbuf[512];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pbuf, sizeof(pbuf));
-    const struct spa_pod *params[1];
+    const struct spa_pod *params[2];
     struct spa_audio_info_raw info = SPA_AUDIO_INFO_RAW_INIT(
         .format = SPA_AUDIO_FORMAT_S16,
         .channels = 2,
-        .rate = AUDIO_RATE);
+        .rate = AUDIO_RATE,
+        .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR });
     params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info);
+    params[1] = spa_pod_builder_add_object(&b,
+        SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+        SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 2, 4));
 
     int r = pw_stream_connect(a->relay_stream, PW_DIRECTION_INPUT, PW_ID_ANY,
-                              PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
-                              params, 1);
+                              PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
+                              params, 2);
     if (r < 0) {
-        spa_hook_remove(&a->relay_listener);
-        pw_stream_destroy(a->relay_stream);
-        a->relay_stream = NULL;
+        teardown_relay_locked(a);
         pw_thread_loop_unlock(a->loop);
         opus_encoder_destroy(a->relay_enc);
         a->relay_enc = NULL;
@@ -597,8 +955,70 @@ bool audio_pw_set_relay(AudioPw *a, bool enable) {
     return true;
 }
 
-bool audio_pw_mic_active(const AudioPw *a)   { return a && a->mic_active; }
-bool audio_pw_relay_active(const AudioPw *a) { return a && a->relay_active; }
+bool audio_pw_mic_active(const AudioPw *a)   { return a && (a->mic_active || a->want_mic_recover); }
+bool audio_pw_relay_active(const AudioPw *a) { return a && (a->relay_active || a->want_relay_recover); }
+
+bool audio_pw_needs_recover(const AudioPw *a) {
+    return a && (atomic_load(&a->pw_lost) || a->want_mic_recover || a->want_relay_recover);
+}
+
+bool audio_pw_recover(AudioPw *a) {
+    if (!a) return true;
+    if (atomic_exchange(&a->pw_lost, false)) {
+        if (a->mic_active) a->want_mic_recover = true;
+        if (a->relay_active) a->want_relay_recover = true;
+        if (a->loop) {
+            pw_thread_loop_lock(a->loop);
+            teardown_mic_locked(a);
+            teardown_relay_locked(a);
+            if (a->core) {
+                spa_hook_remove(&a->core_hook);
+                pw_core_disconnect(a->core);
+                a->core = NULL;
+            }
+            if (a->ctx) { pw_context_destroy(a->ctx); a->ctx = NULL; }
+            pw_thread_loop_unlock(a->loop);
+            pw_thread_loop_stop(a->loop);
+            pw_thread_loop_destroy(a->loop);
+            a->loop = NULL;
+        }
+        pthread_mutex_lock(&a->mic_mu);
+        if (a->mic_dec) { opus_decoder_destroy(a->mic_dec); a->mic_dec = NULL; }
+        a->mic_rpos = a->mic_wpos = 0;
+        a->mic_primed = false;
+        pthread_mutex_unlock(&a->mic_mu);
+        if (a->relay_enc) { opus_encoder_destroy(a->relay_enc); a->relay_enc = NULL; }
+        a->relay_acc_frames = 0;
+        a->relay_silent_frames = 150;
+    }
+    if (!a->want_mic_recover && !a->want_relay_recover) return true;
+    if (!ensure_loop(a)) return false;
+    if (a->want_mic_recover) {
+        if (!audio_pw_set_mic(a, true)) return false;
+        a->want_mic_recover = false;
+    }
+    if (a->want_relay_recover) {
+        if (!audio_pw_set_relay(a, true)) return false;
+        a->want_relay_recover = false;
+    }
+    return true;
+}
+
+int audio_pw_mic_event_fd(const AudioPw *a) {
+    return a ? a->mic_ev_fd : -1;
+}
+
+bool audio_pw_mic_has_consumer(const AudioPw *a) {
+    return a && a->mic_active && atomic_load(&a->mic_consumer);
+}
+
+int audio_pw_relay_event_fd(const AudioPw *a) {
+    return a ? a->relay_ev_fd : -1;
+}
+
+bool audio_pw_relay_has_audio(const AudioPw *a) {
+    return a && a->relay_active && atomic_load(&a->relay_has_audio);
+}
 
 void audio_pw_push_mic_packet(AudioPw *a, const uint8_t *pkt, size_t len) {
     if (!a || !a->mic_active || !pkt || len <= AUDIO_HDR_SIZE) return;

@@ -1,8 +1,12 @@
 package com.voidrose.wllink
 
+import android.Manifest
 import android.app.*
 import android.content.*
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -14,7 +18,9 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import java.io.*
 import java.net.*
 import java.nio.ByteBuffer
@@ -22,8 +28,50 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+
+data class ShortcutItem(val id: Int, val label: String)
+
+data class MediaSinkInfo(
+    val name: String,
+    val volPct: Int,
+    val isDefault: Boolean,
+    val isBt: Boolean
+)
+
+data class MediaAppInfo(
+    val name: String,
+    val volPct: Int,
+    val muted: Boolean,
+    val hasStream: Boolean,
+    val hasMpris: Boolean,
+    val isPlaying: Boolean,
+    val pinned: Boolean,
+    val canPrev: Boolean,
+    val canNext: Boolean,
+    val canSeek: Boolean,
+    val sinkIdx: Int,
+    val posMs: Long,
+    val durMs: Long,
+    val title: String,
+    val artist: String
+)
+
+data class MediaState(
+    val loaded: Boolean = false,
+    val masterVolPct: Int = 50,
+    val masterMuted: Boolean = false,
+    val sinks: List<MediaSinkInfo> = emptyList(),
+    val apps: List<MediaAppInfo> = emptyList(),
+    val srcVolPct: Int = 100,
+    val srcMuted: Boolean = false,
+    val sources: List<MediaSinkInfo> = emptyList(),
+    val snapshotMonoMs: Long = 0L
+)
 
 data class LinkUiState(
     val connected: Boolean = false,
@@ -33,9 +81,14 @@ data class LinkUiState(
     val transport: String = "none",
     val rttMs: Int = -1,
     val micOn: Boolean = false,
+    val micStreaming: Boolean = false,
     val camOn: Boolean = false,
+    val camStreaming: Boolean = false,
     val relayOn: Boolean = false,
+    val relayStreaming: Boolean = false,
     val camCfg: CamConfig = CamConfig(),
+    val shortcuts: List<ShortcutItem> = emptyList(),
+    val media: MediaState = MediaState(),
     val lastStatus: String = "",
     val lastPcClip: String = "",
     val pcClipPendingApply: Boolean = false
@@ -55,6 +108,7 @@ class LinkService : Service() {
         const val ACTION_PAIR_URI = "com.voidrose.wllink.PAIR_URI"
         const val ACTION_SEND_URIS = "com.voidrose.wllink.SEND_URIS"
         const val ACTION_SEND_CLIP = "com.voidrose.wllink.SEND_CLIP"
+        const val ACTION_COPY_TO_CLIP = "com.voidrose.wllink.COPY_TO_CLIP"
 
         @Volatile var instance: LinkService? = null
         @Volatile var uiState: LinkUiState = LinkUiState()
@@ -76,13 +130,17 @@ class LinkService : Service() {
     private lateinit var camStreamer: CameraStreamer
     private val ioExec = Executors.newCachedThreadPool()
     private val sendExec = Executors.newSingleThreadExecutor()
+    /* Strict FIFO single-thread key/shortcut queue with 0 idle threads (auto-reclaims after 5s) */
+    private val keyExec = ThreadPoolExecutor(0, 1, 5L, TimeUnit.SECONDS, LinkedBlockingQueue())
 
     @Volatile private var sessionHandle: Long = 0L
     @Volatile private var tcpSocket: Socket? = null
     @Volatile private var tcpPfd: ParcelFileDescriptor? = null
+    @Volatile private var udpThread: Thread? = null
     private val running = AtomicBoolean(false)
     private val desiredConnected = AtomicBoolean(false)
     private val reconnecting = AtomicBoolean(false)
+    private val mediaWatching = AtomicBoolean(false)
     private var lastClipSha: ByteArray? = null
 
     private var wifiLock: WifiManager.WifiLock? = null
@@ -90,6 +148,29 @@ class LinkService : Service() {
     private var netCb: ConnectivityManager.NetworkCallback? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var backoffMs = 1000L
+    private val trackpadActive = AtomicBoolean(false)
+    @Volatile private var lastInputTxMs = 0L
+    private val trackpadKeepalivePkt = byteArrayOf(NativeBridge.IN_KEEPALIVE.toByte())
+    private val TRACKPAD_WARM_TTL_MS = 120_000L  /* Keep Wi-Fi radio warm for 2 min after last touch while Trackpad is open */
+    private val TRACKPAD_KEEPALIVE_MS = 150L     /* < 200ms MediaTek fast-PSM idle timeout (~180 B/s only when foreground & idle) */
+    private val trackpadKeepaliveRunnable = object : Runnable {
+        override fun run() {
+            if (!trackpadActive.get() || !uiState.connected || uiState.transport != "wifi") return
+            val h = sessionHandle
+            if (h == 0L) return
+            val now = SystemClock.elapsedRealtime()
+            val idle = now - lastInputTxMs
+            if (idle >= TRACKPAD_WARM_TTL_MS) return
+            if (idle >= TRACKPAD_KEEPALIVE_MS - 15L) {
+                ioExec.execute {
+                    if (sessionHandle == h && trackpadActive.get()) {
+                        NativeBridge.nativeSendRealtime(h, NativeBridge.CH_INPUT, 0, trackpadKeepalivePkt)
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, TRACKPAD_KEEPALIVE_MS)
+        }
+    }
     private val reconnectRunnable = Runnable {
         if (desiredConnected.get() && !uiState.connected && !uiState.connecting) {
             val saved = store.getPairedHost()
@@ -115,10 +196,16 @@ class LinkService : Service() {
         val name: String,
         val totalSize: Long
     )
-    private val pendingTx = java.util.concurrent.ConcurrentHashMap<Int, TxFile>()
+    private val txLock = Any()
+    private val txQueue = ArrayDeque<TxFile>()
+    private var activeTx: TxFile? = null
+    private var txBatchDone = 0
+    private var txBatchTotal = 0
     private val pendingShareLock = Any()
+    private val streamLock = Any()
     private val pendingShareUris = ArrayList<Uri>()
     private var pendingShareText: String? = null
+    private var pendingClipPng: ByteArray? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -169,8 +256,11 @@ class LinkService : Service() {
             } else {
                 if (wakeLock?.isHeld == true) wakeLock?.release()
             }
-            val keepWifi = uiState.connected && uiState.transport == "wifi"
-            if (keepWifi || streaming) {
+            /* Only hold low-latency Wi-Fi lock while Trackpad is foregrounded or a media stream is active!
+             * Background/locked idle keeps TCP alive with normal Wi-Fi power management (zero extra drain). */
+            val needLowLatWifi = uiState.connected && uiState.transport == "wifi" &&
+                (streaming || trackpadActive.get())
+            if (needLowLatWifi) {
                 if (wifiLock?.isHeld == false) wifiLock?.acquire()
             } else {
                 if (wifiLock?.isHeld == true) wifiLock?.release()
@@ -306,6 +396,53 @@ class LinkService : Service() {
                     }
                 }
             }
+            ACTION_COPY_TO_CLIP -> {
+                @Suppress("DEPRECATION")
+                val uri: Uri? = intent.getParcelableExtra("uri")
+                val text = intent.getStringExtra("text")
+                if (uri != null) {
+                    ioExec.execute {
+                        val png = decodeUriToPngBytes(uri)
+                        if (png == null || png.isEmpty()) {
+                            showShortToast("Could not read image")
+                            return@execute
+                        }
+                        if (uiState.connected && sessionHandle != 0L) {
+                            sendClipboardBytes(NativeBridge.CLIP_PNG, png, "Image", force = true, showToast = true)
+                        } else {
+                            val saved = store.getPairedHost()
+                            if (saved != null) {
+                                synchronized(pendingShareLock) { pendingClipPng = png }
+                                if (!uiState.connecting) {
+                                    desiredConnected.set(true)
+                                    backoffMs = 1000L
+                                    connectSmartAsync(saved, false)
+                                }
+                            } else {
+                                showShortToast("Not paired yet")
+                                stopServiceCleanly("Not paired yet", unpair = false, notifyPeer = false)
+                            }
+                        }
+                    }
+                } else if (!text.isNullOrEmpty()) {
+                    if (uiState.connected && sessionHandle != 0L) {
+                        sendClipboardText(text, force = true, showToast = true)
+                    } else {
+                        val saved = store.getPairedHost()
+                        if (saved != null) {
+                            synchronized(pendingShareLock) { pendingShareText = text }
+                            if (!uiState.connecting) {
+                                desiredConnected.set(true)
+                                backoffMs = 1000L
+                                connectSmartAsync(saved, false)
+                            }
+                        } else {
+                            showShortToast("Not paired yet")
+                            stopServiceCleanly("Not paired yet", unpair = false, notifyPeer = false)
+                        }
+                    }
+                }
+            }
         }
         return START_STICKY
     }
@@ -321,6 +458,7 @@ class LinkService : Service() {
         syncPowerLocks(false)
         ioExec.shutdownNow()
         sendExec.shutdownNow()
+        keyExec.shutdownNow()
         instance = null
         super.onDestroy()
     }
@@ -431,8 +569,8 @@ class LinkService : Service() {
             val baseTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             val types = baseTypes or
-                (if (uiState.micOn) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
-                (if (uiState.camOn) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0) or
+                (if (uiState.micStreaming) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
+                (if (uiState.camStreaming) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0) or
                 extraTypes
             try {
                 startForeground(NOTIF_ID, notif, types)
@@ -450,14 +588,17 @@ class LinkService : Service() {
         val st = uiState
         if (!st.connected) return
         val streams = mutableListOf<String>()
-        if (st.micOn) streams.add("Mic")
-        if (st.camOn) streams.add("Camera")
-        if (st.relayOn) streams.add("Relay")
+        if (st.micOn) streams.add(if (st.micStreaming) "Mic" else "Mic (standby)")
+        if (st.camOn) streams.add(if (st.camStreaming) "Camera" else "Camera (standby)")
+        if (st.relayOn) streams.add(if (st.relayStreaming) "Relay" else "Relay (standby)")
         val tr = if (st.transport == "usb") "USB" else "Wi-Fi"
         val txt = if (streams.isNotEmpty()) "${streams.joinToString(" · ")} · $tr"
                   else "Connected · $tr"
         startFg(txt)
     }
+
+    private fun hasPerm(perm: String): Boolean =
+        ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
 
     private fun updateStatus(msg: String) {
         publish(uiState.copy(lastStatus = msg))
@@ -583,8 +724,8 @@ class LinkService : Service() {
             val serverName = NativeBridge.nativeHandshakeMsg2(handle, msg2)
                 ?: throw IOException("msg2 auth failed")
 
-            /* 16s TCP read timeout detects half-open zombie Wi-Fi sockets cleanly (PC pings every 5s) */
-            sock.soTimeout = 16000
+            /* 30s TCP read timeout matches 10s idle ping cadence (detects half-open Wi-Fi sockets cleanly) */
+            sock.soTimeout = 30000
             val pfd = ParcelFileDescriptor.fromSocket(sock)
             val localUdpPort = NativeBridge.nativeAttachTransport(handle, pfd.fd, isUsb, host, port)
             if (localUdpPort < 0) {
@@ -602,10 +743,7 @@ class LinkService : Service() {
             running.set(true)
             backoffMs = 1000L
             reconnecting.set(false)
-            /* Hold low-latency Wi-Fi lock on Wi-Fi while connected so 120Hz trackpad & clipboard stay < 5ms */
-            if (!isUsb) {
-                try { if (wifiLock?.isHeld == false) wifiLock?.acquire() } catch (_: Exception) {}
-            }
+            syncPowerLocks(false)
 
             val tr = if (isUsb) "usb" else "wifi"
             publish(
@@ -616,6 +754,7 @@ class LinkService : Service() {
                     transport = tr,
                     rttMs = if (isUsb) 1 else -1,
                     camCfg = uiState.camCfg,
+                    shortcuts = uiState.shortcuts,
                     lastStatus = "Connected via ${if (isUsb) "USB" else "Wi-Fi"}"
                 )
             )
@@ -631,11 +770,20 @@ class LinkService : Service() {
                 NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, bindPkt)
             }
             sendHello(handle)
+            sendCamCfgPacket(handle, uiState.camCfg)
+            if (mediaWatching.get()) {
+                NativeBridge.nativeSendReliable(
+                    handle, NativeBridge.CH_MEDIA, 0,
+                    byteArrayOf(NativeBridge.MEDIA_WATCH.toByte(), 1)
+                )
+            }
             flushPendingShares()
 
-            // Spawn UDP reader loop for low-latency PC->Phone AudioRelay on Wi-Fi
+            // Spawn zero-wakeup eventfd UDP reader thread for low-latency PC->Phone AudioRelay on Wi-Fi
             if (!isUsb && localUdpPort > 0) {
-                ioExec.execute { udpReaderLoop(handle) }
+                val t = Thread({ udpReaderLoop(handle) }, "wllink-udp-rx")
+                udpThread = t
+                t.start()
             }
             // Spawn periodic battery & RTT heartbeat
             ioExec.execute { heartbeatLoop(handle) }
@@ -662,13 +810,13 @@ class LinkService : Service() {
     private fun heartbeatLoop(handle: Long) {
         var tick = 0
         while (running.get() && sessionHandle == handle) {
-            try { Thread.sleep(5000) } catch (_: InterruptedException) { break }
+            try { Thread.sleep(10000) } catch (_: InterruptedException) { break }
             if (!running.get() || sessionHandle != handle) break
             val us = System.nanoTime() / 1000L
             val ping = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
                 .put(NativeBridge.CTRL_PING.toByte()).putLong(us).array()
             if (!NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, ping)) break
-            if (++tick % 6 == 0) sendHello(handle)
+            if (++tick % 3 == 0) sendHello(handle)
         }
     }
 
@@ -703,7 +851,106 @@ class LinkService : Service() {
             NativeBridge.CH_CONTROL -> handleControl(handle, plain)
             NativeBridge.CH_CLIPBOARD -> handleClipboard(plain)
             NativeBridge.CH_FILE -> handleFilePacket(handle, plain)
+            NativeBridge.CH_MEDIA -> handleMediaPacket(plain)
         }
+    }
+
+    private fun handleMediaPacket(plain: ByteArray) {
+        if (plain.size < 5) return
+        if ((plain[0].toInt() and 0xff) != NativeBridge.MEDIA_STATE) return
+        var pos = 1
+        val masterVol = plain[pos++].toInt() and 0xff
+        val masterMuted = plain[pos++].toInt() != 0
+        val nsinks = plain[pos++].toInt() and 0xff
+        val sinks = ArrayList<MediaSinkInfo>(nsinks)
+        fun readStr(): String {
+            if (pos >= plain.size) return ""
+            val l = plain[pos++].toInt() and 0xff
+            if (pos + l > plain.size) { pos = plain.size; return "" }
+            val s = String(plain, pos, l, Charsets.UTF_8)
+            pos += l
+            return s
+        }
+        fun readU32(): Long {
+            if (pos + 4 > plain.size) { pos = plain.size; return 0L }
+            val v = (plain[pos].toLong() and 0xffL) or
+                ((plain[pos + 1].toLong() and 0xffL) shl 8) or
+                ((plain[pos + 2].toLong() and 0xffL) shl 16) or
+                ((plain[pos + 3].toLong() and 0xffL) shl 24)
+            pos += 4
+            return v
+        }
+        for (i in 0 until nsinks) {
+            if (pos + 2 > plain.size) break
+            val fl = plain[pos++].toInt() and 0xff
+            val v = plain[pos++].toInt() and 0xff
+            val name = readStr()
+            sinks.add(MediaSinkInfo(name, v, (fl and 1) != 0, (fl and 2) != 0))
+        }
+        if (pos >= plain.size) return
+        val napps = plain[pos++].toInt() and 0xff
+        val apps = ArrayList<MediaAppInfo>(napps)
+        for (i in 0 until napps) {
+            if (pos + 11 > plain.size) break
+            val fl = plain[pos++].toInt() and 0xff
+            val v = plain[pos++].toInt() and 0xff
+            val si = plain[pos++].toInt() and 0xff
+            val posMs = readU32()
+            val durMs = readU32()
+            val name = readStr()
+            val title = readStr()
+            val artist = readStr()
+            apps.add(
+                MediaAppInfo(
+                    name = name,
+                    volPct = v,
+                    muted = (fl and 1) != 0,
+                    hasStream = (fl and 2) != 0,
+                    hasMpris = (fl and 4) != 0,
+                    isPlaying = (fl and 8) != 0,
+                    pinned = (fl and 16) != 0,
+                    canPrev = (fl and 32) != 0,
+                    canNext = (fl and 64) != 0,
+                    canSeek = (fl and 128) != 0,
+                    sinkIdx = if (si == 255) -1 else si,
+                    posMs = posMs,
+                    durMs = durMs,
+                    title = title,
+                    artist = artist
+                )
+            )
+        }
+        var srcVol = 100
+        var srcMuted = false
+        val sources = ArrayList<MediaSinkInfo>()
+        if (pos + 3 <= plain.size) {
+            srcVol = plain[pos++].toInt() and 0xff
+            srcMuted = plain[pos++].toInt() != 0
+            val nsrc = plain[pos++].toInt() and 0xff
+            for (i in 0 until nsrc) {
+                if (pos + 2 > plain.size) break
+                val fl = plain[pos++].toInt() and 0xff
+                val v = plain[pos++].toInt() and 0xff
+                val name = readStr()
+                sources.add(MediaSinkInfo(name, v, (fl and 1) != 0, (fl and 2) != 0))
+            }
+        }
+        val monoNow = SystemClock.elapsedRealtime()
+        publish(
+            uiState.copy(
+                media = MediaState(
+                    loaded = true,
+                    masterVolPct = masterVol,
+                    masterMuted = masterMuted,
+                    sinks = sinks,
+                    apps = apps,
+                    srcVolPct = srcVol,
+                    srcMuted = srcMuted,
+                    sources = sources,
+                    snapshotMonoMs = monoNow
+                )
+            )
+        )
     }
 
     private fun handleControl(handle: Long, plain: ByteArray) {
@@ -765,6 +1012,35 @@ class LinkService : Service() {
             NativeBridge.CTRL_CAM_PLI -> {
                 camStreamer.requestKeyframe()
             }
+            NativeBridge.CTRL_STREAM_DEMAND -> {
+                if (plain.size >= 3) {
+                    val sid = plain[1].toInt() and 0xff
+                    val active = plain[2].toInt() != 0
+                    when (sid) {
+                        NativeBridge.STREAM_MIC -> setMicDemand(handle, active)
+                        NativeBridge.STREAM_AUDIO_RELAY -> setRelayDemand(handle, active)
+                        NativeBridge.STREAM_CAM -> setCamDemand(handle, active)
+                    }
+                }
+            }
+            NativeBridge.CTRL_SHORTCUTS -> {
+                if (plain.size >= 2) {
+                    val count = plain[1].toInt() and 0xff
+                    val list = ArrayList<ShortcutItem>(count)
+                    var pos = 2
+                    for (i in 0 until count) {
+                        if (pos + 2 > plain.size) break
+                        val id = plain[pos].toInt() and 0xff
+                        val ll = plain[pos + 1].toInt() and 0xff
+                        pos += 2
+                        if (pos + ll > plain.size) break
+                        val lbl = String(plain, pos, ll, Charsets.UTF_8)
+                        pos += ll
+                        list.add(ShortcutItem(id, lbl))
+                    }
+                    publish(uiState.copy(shortcuts = list))
+                }
+            }
             NativeBridge.CTRL_CAM_CFG -> {
                 if (plain.size >= 11) {
                     val bb = ByteBuffer.wrap(plain, 1, 10).order(ByteOrder.LITTLE_ENDIAN)
@@ -783,7 +1059,16 @@ class LinkService : Service() {
                         torch = if (lens == 1) false else torch,
                         bitrateKbps = if (br > 500) br else 3500
                     )
-                    publish(uiState.copy(camCfg = cfg))
+                    synchronized(streamLock) {
+                        publish(uiState.copy(camCfg = cfg))
+                        if (uiState.camOn) {
+                            if (uiState.camStreaming) {
+                                camStreamer.setTorch(cfg.torch && cfg.lens == 0)
+                            } else {
+                                CameraStreamer.setStandbyTorch(this, cfg.torch && cfg.lens == 0)
+                            }
+                        }
+                    }
                 }
             }
             NativeBridge.CTRL_DISCONNECT -> {
@@ -887,10 +1172,21 @@ class LinkService : Service() {
             }
             NativeBridge.FILE_CANCEL -> {
                 if (rxFile?.id == fid) closeRxFile(delete = true)
-                pendingTx.remove(fid)
+                var nextToOffer: TxFile? = null
+                synchronized(txLock) {
+                    if (activeTx?.id == fid) {
+                        activeTx = null
+                        nextToOffer = startNextTxLocked()
+                    } else {
+                        txQueue.removeAll { it.id == fid }
+                    }
+                }
+                nextToOffer?.let { sendFileOffer(handle, it) }
             }
             NativeBridge.FILE_ACCEPT -> {
-                val tx = pendingTx.remove(fid) ?: return
+                val tx = synchronized(txLock) {
+                    if (activeTx?.id == fid) activeTx else null
+                } ?: return
                 sendExec.execute { streamTxFile(handle, tx) }
             }
         }
@@ -903,6 +1199,36 @@ class LinkService : Service() {
         if (delete) {
             try { contentResolver.delete(rf.uri, null, null) } catch (_: Exception) {}
         }
+    }
+
+    private fun startNextTxLocked(): TxFile? {
+        if (activeTx != null) return null
+        val next = txQueue.removeFirstOrNull()
+        if (next == null) {
+            txBatchDone = 0
+            txBatchTotal = 0
+            return null
+        }
+        activeTx = next
+        return next
+    }
+
+    private fun sendFileOffer(handle: Long, tx: TxFile) {
+        val nameBytes = tx.name.toByteArray(Charsets.UTF_8)
+        val offer = ByteBuffer.allocate(15 + nameBytes.size).order(ByteOrder.LITTLE_ENDIAN)
+            .put(NativeBridge.FILE_OFFER.toByte())
+            .putInt(tx.id)
+            .putLong(tx.totalSize)
+            .putShort(nameBytes.size.toShort())
+            .put(nameBytes).array()
+        if (!NativeBridge.nativeSendReliable(handle, NativeBridge.CH_FILE, 0, offer)) {
+            synchronized(txLock) {
+                if (activeTx?.id == tx.id) activeTx = null
+            }
+            return
+        }
+        val (idx, tot) = synchronized(txLock) { Pair(txBatchDone + 1, txBatchTotal) }
+        updateStatus(if (tot > 1) "Sending $idx/$tot: ${tx.name}…" else "Sending ${tx.name}…")
     }
 
     fun sendFileUri(uri: Uri) {
@@ -927,16 +1253,13 @@ class LinkService : Service() {
                 if (size < 0) return@execute
 
                 val fid = nextFileId.getAndIncrement()
-                val nameBytes = name.toByteArray(Charsets.UTF_8)
-                val offer = ByteBuffer.allocate(15 + nameBytes.size).order(ByteOrder.LITTLE_ENDIAN)
-                    .put(NativeBridge.FILE_OFFER.toByte())
-                    .putInt(fid)
-                    .putLong(size)
-                    .putShort(nameBytes.size.toShort())
-                    .put(nameBytes).array()
-                pendingTx[fid] = TxFile(fid, uri, name, size)
-                NativeBridge.nativeSendReliable(handle, NativeBridge.CH_FILE, 0, offer)
-                updateStatus("Sending $name…")
+                val tx = TxFile(fid, uri, name, size)
+                val toStart = synchronized(txLock) {
+                    txQueue.addLast(tx)
+                    txBatchTotal++
+                    startNextTxLocked()
+                }
+                toStart?.let { sendFileOffer(handle, it) }
             } catch (e: Exception) {
                 Log.e("wllink", "sendFileUri failed", e)
             }
@@ -944,6 +1267,7 @@ class LinkService : Service() {
     }
 
     private fun streamTxFile(handle: Long, tx: TxFile) {
+        var sentOk = false
         try {
             val sha = MessageDigest.getInstance("SHA-256")
             contentResolver.openInputStream(tx.uri)?.use { inp ->
@@ -966,10 +1290,27 @@ class LinkService : Service() {
                 .put(NativeBridge.FILE_DONE.toByte())
                 .putInt(tx.id)
                 .put(sha.digest()).array()
-            NativeBridge.nativeSendReliable(handle, NativeBridge.CH_FILE, 0, done)
-            updateStatus("Sent ${tx.name}")
+            if (NativeBridge.nativeSendReliable(handle, NativeBridge.CH_FILE, 0, done)) {
+                sentOk = true
+            }
         } catch (e: Exception) {
             Log.e("wllink", "streamTxFile failed", e)
+        } finally {
+            var next: TxFile? = null
+            var batchDone = 0
+            var batchTot = 0
+            synchronized(txLock) {
+                if (activeTx?.id == tx.id) activeTx = null
+                if (sentOk) txBatchDone++
+                batchDone = txBatchDone
+                batchTot = txBatchTotal
+                next = startNextTxLocked()
+            }
+            if (next != null) {
+                sendFileOffer(handle, next!!)
+            } else if (sentOk) {
+                updateStatus(if (batchTot > 1) "Sent $batchDone files" else "Sent ${tx.name}")
+            }
         }
     }
 
@@ -984,27 +1325,257 @@ class LinkService : Service() {
         }
     }
 
-    fun sendClipboardText(text: String, force: Boolean = false) {
+    private fun showShortToast(msg: String) {
+        mainHandler.post {
+            try { Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show() } catch (_: Exception) {}
+        }
+    }
+
+    private fun decodeUriToPngBytes(uri: Uri): ByteArray? {
+        try {
+            val maxRaw = 25 * 1024 * 1024
+            val baos = ByteArrayOutputStream()
+            contentResolver.openInputStream(uri)?.use { ins ->
+                val buf = ByteArray(16384)
+                var total = 0
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxRaw) return null
+                    baos.write(buf, 0, n)
+                }
+            } ?: return null
+            val raw = baos.toByteArray()
+            if (raw.isEmpty()) return null
+
+            val maxClip = 10 * 1024 * 1024
+            val isPng = raw.size >= 8 &&
+                raw[0] == 0x89.toByte() && raw[1] == 0x50.toByte() &&
+                raw[2] == 0x4E.toByte() && raw[3] == 0x47.toByte() &&
+                raw[4] == 0x0D.toByte() && raw[5] == 0x0A.toByte() &&
+                raw[6] == 0x1A.toByte() && raw[7] == 0x0A.toByte()
+            if (isPng && raw.size <= maxClip) return raw
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+            var sample = 1
+            var maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            while (maxDim / sample > 2560) sample *= 2
+
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            var bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return null
+            try {
+                for (attempt in 0 until 3) {
+                    val out = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    val png = out.toByteArray()
+                    if (png.size <= maxClip) return png
+                    val nw = (bmp.width * 3) / 4
+                    val nh = (bmp.height * 3) / 4
+                    if (nw < 64 || nh < 64) return null
+                    val scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true)
+                    if (scaled !== bmp) bmp.recycle()
+                    bmp = scaled
+                }
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            return null
+        } catch (e: Exception) {
+            Log.e("wllink", "decodeUriToPngBytes failed", e)
+            return null
+        }
+    }
+
+    fun sendClipboardBytes(kind: Int, raw: ByteArray, label: String, force: Boolean = true, showToast: Boolean = false) {
         val handle = sessionHandle
         if (handle == 0L || !uiState.connected) return
-        val raw = text.toByteArray(Charsets.UTF_8)
-        if (raw.size + 33 > 65536) return
+        if (raw.isEmpty() || raw.size > 10 * 1024 * 1024) return
         val sha = MessageDigest.getInstance("SHA-256").digest(raw)
         if (!force && lastClipSha != null && lastClipSha.contentEquals(sha)) return
         lastClipSha = sha
-        val pkt = ByteArray(33 + raw.size)
-        pkt[0] = NativeBridge.CLIP_UTF8.toByte()
-        System.arraycopy(sha, 0, pkt, 1, 32)
-        System.arraycopy(raw, 0, pkt, 33, raw.size)
+
         ioExec.execute {
-            if (NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CLIPBOARD, 0, pkt)) {
-                updateStatus("Clipboard sent")
+            val ok = if (raw.size + 33 <= 60000) {
+                val pkt = ByteArray(33 + raw.size)
+                pkt[0] = kind.toByte()
+                System.arraycopy(sha, 0, pkt, 1, 32)
+                System.arraycopy(raw, 0, pkt, 33, raw.size)
+                NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CLIPBOARD, 0, pkt)
+            } else {
+                val chunkSz = 57344
+                var off = 0
+                var allOk = true
+                while (off < raw.size) {
+                    val take = minOf(chunkSz, raw.size - off)
+                    val pkt = ByteArray(10 + take)
+                    pkt[0] = NativeBridge.CLIP_CHUNK.toByte()
+                    pkt[1] = kind.toByte()
+                    pkt[2] = (raw.size and 0xff).toByte()
+                    pkt[3] = ((raw.size ushr 8) and 0xff).toByte()
+                    pkt[4] = ((raw.size ushr 16) and 0xff).toByte()
+                    pkt[5] = ((raw.size ushr 24) and 0xff).toByte()
+                    pkt[6] = (off and 0xff).toByte()
+                    pkt[7] = ((off ushr 8) and 0xff).toByte()
+                    pkt[8] = ((off ushr 16) and 0xff).toByte()
+                    pkt[9] = ((off ushr 24) and 0xff).toByte()
+                    System.arraycopy(raw, off, pkt, 10, take)
+                    if (!NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CLIPBOARD, 0, pkt)) {
+                        allOk = false
+                        break
+                    }
+                    off += take
+                }
+                allOk
             }
+            if (ok) {
+                val peer = uiState.peerName.ifEmpty { "Arch" }
+                updateStatus("Copied $label to $peer")
+                if (showToast) showShortToast("Copied $label to $peer")
+            } else if (showToast) {
+                showShortToast("Failed to copy to clipboard")
+            }
+        }
+    }
+
+    fun sendClipboardText(text: String, force: Boolean = false, showToast: Boolean = false) {
+        val raw = text.toByteArray(Charsets.UTF_8)
+        sendClipboardBytes(NativeBridge.CLIP_UTF8, raw, "text", force = force, showToast = showToast)
+    }
+
+    fun setTrackpadActive(active: Boolean) {
+        val prev = trackpadActive.getAndSet(active)
+        if (!active) {
+            mainHandler.removeCallbacks(trackpadKeepaliveRunnable)
+            syncPowerLocks(uiState.micStreaming || uiState.camStreaming || uiState.relayStreaming)
+            return
+        }
+        if (!uiState.connected || uiState.transport != "wifi") return
+        syncPowerLocks(uiState.micStreaming || uiState.camStreaming || uiState.relayStreaming)
+        val now = SystemClock.elapsedRealtime()
+        if (prev && now - lastInputTxMs >= TRACKPAD_WARM_TTL_MS) return
+        if (!prev) lastInputTxMs = now
+        val h = sessionHandle
+        if (h != 0L && !prev) {
+            ioExec.execute { NativeBridge.nativeSendRealtime(h, NativeBridge.CH_INPUT, 0, trackpadKeepalivePkt) }
+        }
+        mainHandler.removeCallbacks(trackpadKeepaliveRunnable)
+        mainHandler.postDelayed(trackpadKeepaliveRunnable, TRACKPAD_KEEPALIVE_MS)
+    }
+
+    fun setMediaWatch(active: Boolean) {
+        val prev = mediaWatching.getAndSet(active)
+        val h = sessionHandle
+        if (h == 0L || !uiState.connected) return
+        if (active == prev && (!active || uiState.media.loaded)) return
+        val pkt = byteArrayOf(NativeBridge.MEDIA_WATCH.toByte(), if (active) 1 else 0)
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun setMasterVolume(pct: Int) {
+        val h = sessionHandle; if (h == 0L) return
+        val clamped = pct.coerceIn(0, 150)
+        val pkt = byteArrayOf(NativeBridge.MEDIA_SINK_VOL.toByte(), clamped.toByte())
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun setMasterMute(muted: Boolean) {
+        val h = sessionHandle; if (h == 0L) return
+        val pkt = byteArrayOf(NativeBridge.MEDIA_SINK_MUTE.toByte(), if (muted) 1 else 0)
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun selectOutputSink(sinkIdx: Int) {
+        val h = sessionHandle; if (h == 0L) return
+        val pkt = byteArrayOf(NativeBridge.MEDIA_SET_SINK.toByte(), (sinkIdx and 0xff).toByte())
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun setAppVolume(appIdx: Int, pct: Int) {
+        val h = sessionHandle; if (h == 0L) return
+        val clamped = pct.coerceIn(0, 150)
+        val pkt = byteArrayOf(NativeBridge.MEDIA_APP_VOL.toByte(), (appIdx and 0xff).toByte(), clamped.toByte())
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun setAppMute(appIdx: Int, muted: Boolean) {
+        val h = sessionHandle; if (h == 0L) return
+        val pkt = byteArrayOf(NativeBridge.MEDIA_APP_MUTE.toByte(), (appIdx and 0xff).toByte(), if (muted) 1 else 0)
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun setAppRoute(appIdx: Int, sinkIdx: Int) {
+        val h = sessionHandle; if (h == 0L) return
+        val si = if (sinkIdx < 0) 255 else (sinkIdx and 0xff)
+        val pkt = byteArrayOf(NativeBridge.MEDIA_APP_ROUTE.toByte(), (appIdx and 0xff).toByte(), si.toByte())
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun sendMediaPlayerCmd(appIdx: Int, cmd: Int) {
+        val h = sessionHandle; if (h == 0L) return
+        val pkt = byteArrayOf(NativeBridge.MEDIA_PLAYER_CMD.toByte(), (appIdx and 0xff).toByte(), (cmd and 0xff).toByte())
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun seekMediaPlayer(appIdx: Int, posMs: Long) {
+        val h = sessionHandle; if (h == 0L) return
+        val clamped = posMs.coerceIn(0L, 0xFFFFFFFFL).toInt()
+        val pkt = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
+            .put(NativeBridge.MEDIA_PLAYER_SEEK.toByte())
+            .put((appIdx and 0xff).toByte())
+            .putInt(clamped).array()
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun setInputVolume(pct: Int) {
+        val h = sessionHandle; if (h == 0L) return
+        val clamped = pct.coerceIn(0, 150)
+        val pkt = byteArrayOf(NativeBridge.MEDIA_SRC_VOL.toByte(), clamped.toByte())
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun setInputMute(muted: Boolean) {
+        val h = sessionHandle; if (h == 0L) return
+        val pkt = byteArrayOf(NativeBridge.MEDIA_SRC_MUTE.toByte(), if (muted) 1 else 0)
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun selectInputSource(srcIdx: Int) {
+        val h = sessionHandle; if (h == 0L) return
+        val pkt = byteArrayOf(NativeBridge.MEDIA_SET_SRC.toByte(), (srcIdx and 0xff).toByte())
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_MEDIA, 0, pkt) }
+    }
+
+    fun onTrackpadTouchDown() {
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastInputTxMs
+        lastInputTxMs = now
+        val h = sessionHandle
+        if (h != 0L && uiState.connected && uiState.transport == "wifi") {
+            if (now - prev >= TRACKPAD_KEEPALIVE_MS) {
+                NativeBridge.nativeSendRealtime(h, NativeBridge.CH_INPUT, 0, trackpadKeepalivePkt)
+            }
+            if (trackpadActive.get()) {
+                mainHandler.removeCallbacks(trackpadKeepaliveRunnable)
+                mainHandler.postDelayed(trackpadKeepaliveRunnable, TRACKPAD_KEEPALIVE_MS)
+            }
+        }
+    }
+
+    private fun markInputTx() {
+        val now = SystemClock.elapsedRealtime()
+        val wasExpired = (now - lastInputTxMs) >= TRACKPAD_WARM_TTL_MS
+        lastInputTxMs = now
+        if (wasExpired && trackpadActive.get() && uiState.connected && uiState.transport == "wifi") {
+            mainHandler.removeCallbacks(trackpadKeepaliveRunnable)
+            mainHandler.postDelayed(trackpadKeepaliveRunnable, TRACKPAD_KEEPALIVE_MS)
         }
     }
 
     fun sendPointerMove(dxPx: Float, dyPx: Float) {
         val h = sessionHandle; if (h == 0L) return
+        markInputTx()
         val dx16 = (dxPx * 16f).toInt().coerceIn(-32767, 32767).toShort()
         val dy16 = (dyPx * 16f).toInt().coerceIn(-32767, 32767).toShort()
         val pkt = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
@@ -1014,6 +1585,7 @@ class LinkService : Service() {
 
     fun sendPointerButton(btn: Int, pressed: Boolean) {
         val h = sessionHandle; if (h == 0L) return
+        markInputTx()
         val pkt = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
             .put(NativeBridge.IN_PTR_BTN.toByte()).putInt(btn).put(if (pressed) 1 else 0).array()
         NativeBridge.nativeSendRealtime(h, NativeBridge.CH_INPUT, 0, pkt)
@@ -1021,6 +1593,7 @@ class LinkService : Service() {
 
     fun sendPointerScroll(dxPx: Float, dyPx: Float) {
         val h = sessionHandle; if (h == 0L) return
+        markInputTx()
         val dx16 = (dxPx * 16f).toInt().coerceIn(-32767, 32767).toShort()
         val dy16 = (dyPx * 16f).toInt().coerceIn(-32767, 32767).toShort()
         val pkt = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
@@ -1028,26 +1601,61 @@ class LinkService : Service() {
         NativeBridge.nativeSendRealtime(h, NativeBridge.CH_INPUT, 0, pkt)
     }
 
-    fun sendKeyEvdev(keycode: Int, pressed: Boolean) {
-        val h = sessionHandle; if (h == 0L) return
+    private fun sendEvdevNow(h: Long, keycode: Int, pressed: Boolean) {
         val pkt = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
             .put(NativeBridge.IN_KEY_EVDEV.toByte()).putInt(keycode).put(if (pressed) 1 else 0).array()
-        NativeBridge.nativeSendRealtime(h, NativeBridge.CH_INPUT, 0, pkt)
+        NativeBridge.nativeSendReliable(h, NativeBridge.CH_INPUT, 0, pkt)
     }
 
-    fun sendKeyUtf8(text: String) {
+    fun sendKeyEvdev(keycode: Int, pressed: Boolean) {
+        val h = sessionHandle; if (h == 0L) return
+        markInputTx()
+        keyExec.execute { sendEvdevNow(h, keycode, pressed) }
+    }
+
+    fun sendKeyCombo(mods: IntArray, keycode: Int) {
+        val h = sessionHandle; if (h == 0L) return
+        markInputTx()
+        val mCopy = mods.copyOf()
+        keyExec.execute {
+            for (m in mCopy) sendEvdevNow(h, m, true)
+            sendEvdevNow(h, keycode, true)
+            sendEvdevNow(h, keycode, false)
+            for (i in mCopy.size - 1 downTo 0) sendEvdevNow(h, mCopy[i], false)
+        }
+    }
+
+    fun sendTextWithMods(mods: IntArray, text: String) {
         val h = sessionHandle; if (h == 0L || text.isEmpty()) return
+        markInputTx()
+        val mCopy = mods.copyOf()
         val raw = text.toByteArray(Charsets.UTF_8)
         val pkt = ByteArray(1 + raw.size)
         pkt[0] = NativeBridge.IN_KEY_UTF8.toByte()
         System.arraycopy(raw, 0, pkt, 1, raw.size)
-        ioExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_INPUT, 0, pkt) }
+        keyExec.execute {
+            for (m in mCopy) sendEvdevNow(h, m, true)
+            NativeBridge.nativeSendReliable(h, NativeBridge.CH_INPUT, 0, pkt)
+            for (i in mCopy.size - 1 downTo 0) sendEvdevNow(h, mCopy[i], false)
+        }
+    }
+
+    fun sendKeyUtf8(text: String) {
+        sendTextWithMods(IntArray(0), text)
     }
 
     fun sendWorkspaceStep(delta: Int) {
         val h = sessionHandle; if (h == 0L) return
+        markInputTx()
         val pkt = byteArrayOf(NativeBridge.IN_WS_STEP.toByte(), delta.coerceIn(-1, 1).toByte())
-        NativeBridge.nativeSendRealtime(h, NativeBridge.CH_INPUT, 0, pkt)
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_INPUT, 0, pkt) }
+    }
+
+    fun sendShortcut(id: Int) {
+        val h = sessionHandle; if (h == 0L) return
+        markInputTx()
+        val pkt = byteArrayOf(NativeBridge.IN_SHORTCUT.toByte(), (id and 0xff).toByte())
+        keyExec.execute { NativeBridge.nativeSendReliable(h, NativeBridge.CH_INPUT, 0, pkt) }
     }
 
     fun toggleMic(enable: Boolean) {
@@ -1065,6 +1673,21 @@ class LinkService : Service() {
         ioExec.execute { setCamInternal(h, enable, cfg, true) }
     }
 
+    private fun sendCamCfgPacket(handle: Long, cfg: CamConfig) {
+        val clean = if (cfg.lens == 1) cfg.copy(torch = false) else cfg
+        val rot = CameraStreamer.initialRotationIdx(this, clean.lens).toByte()
+        val pkt = ByteBuffer.allocate(11).order(ByteOrder.LITTLE_ENDIAN)
+            .put(NativeBridge.CTRL_CAM_CFG.toByte())
+            .putShort(clean.width.toShort())
+            .putShort(clean.height.toShort())
+            .put(clean.fps.toByte())
+            .put(clean.lens.toByte())
+            .put(if (clean.torch) 1 else 0)
+            .put(rot)
+            .putShort(clean.bitrateKbps.toShort()).array()
+        NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+    }
+
     fun updateCamConfig(cfg: CamConfig) {
         val clean = if (cfg.lens == 1) cfg.copy(torch = false) else cfg
         val h = sessionHandle
@@ -1073,18 +1696,7 @@ class LinkService : Service() {
         } else {
             publish(uiState.copy(camCfg = clean))
             if (h != 0L && uiState.connected) {
-                ioExec.execute {
-                    val pkt = ByteBuffer.allocate(11).order(ByteOrder.LITTLE_ENDIAN)
-                        .put(NativeBridge.CTRL_CAM_CFG.toByte())
-                        .putShort(clean.width.toShort())
-                        .putShort(clean.height.toShort())
-                        .put(clean.fps.toByte())
-                        .put(clean.lens.toByte())
-                        .put(if (clean.torch) 1 else 0)
-                        .put(0)
-                        .putShort(clean.bitrateKbps.toShort()).array()
-                    NativeBridge.nativeSendReliable(h, NativeBridge.CH_CONTROL, 0, pkt)
-                }
+                ioExec.execute { sendCamCfgPacket(h, clean) }
             }
         }
     }
@@ -1092,72 +1704,233 @@ class LinkService : Service() {
     private fun flushPendingShares() {
         val uris: List<Uri>
         val txt: String?
+        val png: ByteArray?
         synchronized(pendingShareLock) {
             uris = ArrayList(pendingShareUris)
             pendingShareUris.clear()
             txt = pendingShareText
             pendingShareText = null
+            png = pendingClipPng
+            pendingClipPng = null
         }
-        if (!txt.isNullOrEmpty()) sendClipboardText(txt, force = true)
+        if (png != null) sendClipboardBytes(NativeBridge.CLIP_PNG, png, "Image", force = true, showToast = true)
+        if (!txt.isNullOrEmpty()) sendClipboardText(txt, force = true, showToast = true)
         for (u in uris) sendFileUri(u)
     }
 
     private fun setMicInternal(handle: Long, enable: Boolean, notifyPeer: Boolean) {
-        /* Upgrade FGS type to MICROPHONE *before* opening AAudio capture (required on Android 11+ background!) */
-        if (enable && Build.VERSION.SDK_INT >= 30) {
-            startFg("Starting Phone Mic…", ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        synchronized(streamLock) {
+            if (enable) {
+                if (!hasPerm(Manifest.permission.RECORD_AUDIO)) {
+                    publish(uiState.copy(micOn = false, micStreaming = false, lastStatus = "Mic permission required"))
+                    val pkt = byteArrayOf(NativeBridge.CTRL_STREAM_CMD.toByte(), NativeBridge.STREAM_MIC.toByte(), 0)
+                    NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+                    return
+                }
+                /* Standby until a Linux app actually records from Phone Mic (CTRL_STREAM_DEMAND=1) */
+                publish(uiState.copy(micOn = true))
+                refreshFgNotif()
+                if (notifyPeer) {
+                    val pkt = byteArrayOf(NativeBridge.CTRL_STREAM_CMD.toByte(), NativeBridge.STREAM_MIC.toByte(), 1)
+                    NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+                }
+            } else {
+                NativeBridge.nativeMicStop(handle)
+                publish(uiState.copy(micOn = false, micStreaming = false))
+                syncPowerLocks(uiState.camStreaming || uiState.relayStreaming)
+                refreshFgNotif()
+                if (notifyPeer) {
+                    val pkt = byteArrayOf(NativeBridge.CTRL_STREAM_CMD.toByte(), NativeBridge.STREAM_MIC.toByte(), 0)
+                    NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+                }
+            }
         }
-        val ok = if (enable) NativeBridge.nativeMicStart(handle) else { NativeBridge.nativeMicStop(handle); true }
-        val active = enable && ok
-        val status = if (enable && !ok) "Mic permission required" else uiState.lastStatus
-        publish(uiState.copy(micOn = active, lastStatus = status))
-        syncPowerLocks(active || uiState.camOn || uiState.relayOn)
-        refreshFgNotif()
-        /* Send state on user toggle OR NACK back to PC if remote enable failed so UIs stay 100% synced */
-        if (notifyPeer || (enable && !ok)) {
-            val pkt = byteArrayOf(NativeBridge.CTRL_STREAM_CMD.toByte(), NativeBridge.STREAM_MIC.toByte(), if (active) 1 else 0)
-            NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+    }
+
+    private fun setMicDemand(handle: Long, active: Boolean) {
+        synchronized(streamLock) {
+            if (sessionHandle != handle) return
+            if (active) {
+                if (!uiState.micOn || uiState.micStreaming) return
+                if (Build.VERSION.SDK_INT >= 30) {
+                    startFg("Starting Phone Mic…", ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                }
+                val ok = NativeBridge.nativeMicStart(handle)
+                if (ok) {
+                    publish(uiState.copy(micStreaming = true))
+                    syncPowerLocks(true)
+                    refreshFgNotif()
+                } else {
+                    publish(uiState.copy(micOn = false, micStreaming = false, lastStatus = "Mic permission required"))
+                    syncPowerLocks(uiState.camStreaming || uiState.relayStreaming)
+                    refreshFgNotif()
+                    val pkt = byteArrayOf(NativeBridge.CTRL_STREAM_CMD.toByte(), NativeBridge.STREAM_MIC.toByte(), 0)
+                    NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+                }
+            } else {
+                if (!uiState.micStreaming) return
+                NativeBridge.nativeMicStop(handle)
+                publish(uiState.copy(micStreaming = false))
+                syncPowerLocks(uiState.camStreaming || uiState.relayStreaming)
+                refreshFgNotif()
+            }
         }
     }
 
     private fun setRelayInternal(handle: Long, enable: Boolean, notifyPeer: Boolean) {
-        val ok = if (enable) NativeBridge.nativeRelayStart(handle) else { NativeBridge.nativeRelayStop(handle); true }
-        val active = enable && ok
-        val status = if (enable && !ok) "Audio Relay failed" else uiState.lastStatus
-        publish(uiState.copy(relayOn = active, lastStatus = status))
-        syncPowerLocks(uiState.micOn || uiState.camOn || active)
-        refreshFgNotif()
-        if (notifyPeer || (enable && !ok)) {
-            val pkt = byteArrayOf(NativeBridge.CTRL_STREAM_CMD.toByte(), NativeBridge.STREAM_AUDIO_RELAY.toByte(), if (active) 1 else 0)
-            NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+        synchronized(streamLock) {
+            if (enable) {
+                /* Standby until PC actually plays non-silent audio (CTRL_STREAM_DEMAND=1) */
+                publish(uiState.copy(relayOn = true))
+                refreshFgNotif()
+                if (notifyPeer) {
+                    val pkt = byteArrayOf(NativeBridge.CTRL_STREAM_CMD.toByte(), NativeBridge.STREAM_AUDIO_RELAY.toByte(), 1)
+                    NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+                }
+            } else {
+                NativeBridge.nativeRelayStop(handle)
+                publish(uiState.copy(relayOn = false, relayStreaming = false))
+                syncPowerLocks(uiState.micStreaming || uiState.camStreaming)
+                refreshFgNotif()
+                if (notifyPeer) {
+                    val pkt = byteArrayOf(NativeBridge.CTRL_STREAM_CMD.toByte(), NativeBridge.STREAM_AUDIO_RELAY.toByte(), 0)
+                    NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+                }
+            }
         }
     }
 
-    private fun setCamInternal(handle: Long, enable: Boolean, cfg: CamConfig, notifyPeer: Boolean) {
-        val clean = if (cfg.lens == 1) cfg.copy(torch = false) else cfg
-        /* Upgrade FGS type to CAMERA *before* opening Camera2 (required on Android 11+ background!) */
-        if (enable && Build.VERSION.SDK_INT >= 30) {
-            startFg("Starting Phone Camera…", ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+    private fun setRelayDemand(handle: Long, active: Boolean) {
+        synchronized(streamLock) {
+            if (sessionHandle != handle) return
+            if (active) {
+                if (!uiState.relayOn || uiState.relayStreaming) return
+                val ok = NativeBridge.nativeRelayStart(handle)
+                if (ok) {
+                    publish(uiState.copy(relayStreaming = true))
+                    syncPowerLocks(true)
+                    refreshFgNotif()
+                } else {
+                    publish(uiState.copy(relayOn = false, relayStreaming = false, lastStatus = "Audio Relay failed"))
+                    syncPowerLocks(uiState.micStreaming || uiState.camStreaming)
+                    refreshFgNotif()
+                    val pkt = byteArrayOf(NativeBridge.CTRL_STREAM_CMD.toByte(), NativeBridge.STREAM_AUDIO_RELAY.toByte(), 0)
+                    NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+                }
+            } else {
+                if (!uiState.relayStreaming) return
+                NativeBridge.nativeRelayStop(handle)
+                publish(uiState.copy(relayStreaming = false))
+                syncPowerLocks(uiState.micStreaming || uiState.camStreaming)
+                refreshFgNotif()
+            }
         }
-        val ok = if (enable) camStreamer.start(clean) else { camStreamer.stop(); true }
-        val active = enable && ok
-        val status = if (enable && !ok) "Camera busy or permission required" else uiState.lastStatus
-        publish(uiState.copy(camOn = active, camCfg = clean, lastStatus = status))
-        syncPowerLocks(uiState.micOn || active || uiState.relayOn)
-        refreshFgNotif()
-        if (notifyPeer || (enable && !ok)) {
-            val pkt = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
-                .put(NativeBridge.CTRL_STREAM_CMD.toByte())
-                .put(NativeBridge.STREAM_CAM.toByte())
-                .put(if (active) 1 else 0)
-                .putShort(clean.width.toShort())
-                .putShort(clean.height.toShort())
-                .put(clean.fps.toByte())
-                .put(clean.lens.toByte())
-                .put(if (clean.torch) 1 else 0)
-                .put(0)
-                .putShort(clean.bitrateKbps.toShort()).array()
-            NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+    }
+
+    private fun sendCamCmdPacket(handle: Long, active: Boolean, clean: CamConfig) {
+        val rot = CameraStreamer.initialRotationIdx(this, clean.lens).toByte()
+        val pkt = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
+            .put(NativeBridge.CTRL_STREAM_CMD.toByte())
+            .put(NativeBridge.STREAM_CAM.toByte())
+            .put(if (active) 1 else 0)
+            .putShort(clean.width.toShort())
+            .putShort(clean.height.toShort())
+            .put(clean.fps.toByte())
+            .put(clean.lens.toByte())
+            .put(if (clean.torch) 1 else 0)
+            .put(rot)
+            .putShort(clean.bitrateKbps.toShort()).array()
+        NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
+    }
+
+    private fun setCamInternal(handle: Long, enable: Boolean, cfg: CamConfig, notifyPeer: Boolean) {
+        synchronized(streamLock) {
+            val prev = uiState.camCfg
+            val wasOn = uiState.camOn
+            val clean = if (cfg.lens == 1) cfg.copy(torch = false) else cfg
+            if (enable) {
+                if (!hasPerm(Manifest.permission.CAMERA)) {
+                    publish(uiState.copy(camOn = false, camStreaming = false, camCfg = clean, lastStatus = "Camera permission required"))
+                    sendCamCmdPacket(handle, false, clean)
+                    return
+                }
+                val torchOnly = wasOn &&
+                    clean.width == prev.width && clean.height == prev.height &&
+                    clean.fps == prev.fps && clean.lens == prev.lens
+                if (uiState.camStreaming) {
+                    if (torchOnly) {
+                        /* Instant <15 ms torch update via Camera2 setRepeatingRequest (zero video interruption!) */
+                        camStreamer.setTorch(clean.torch && clean.lens == 0)
+                        publish(uiState.copy(camOn = true, camStreaming = true, camCfg = clean))
+                        if (notifyPeer) sendCamCfgPacket(handle, clean)
+                        return
+                    }
+                    /* Already streaming to an active consumer -> apply new lens/res/fps live! */
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        startFg("Updating Phone Camera…", ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+                    }
+                    CameraStreamer.setStandbyTorch(this, false)
+                    val ok = camStreamer.start(clean)
+                    if (!ok) {
+                        publish(uiState.copy(camOn = false, camStreaming = false, camCfg = clean, lastStatus = "Camera busy or permission required"))
+                        syncPowerLocks(uiState.micStreaming || uiState.relayStreaming)
+                        refreshFgNotif()
+                        sendCamCmdPacket(handle, false, clean)
+                        return
+                    }
+                    publish(uiState.copy(camOn = true, camStreaming = true, camCfg = clean))
+                } else {
+                    /* Standby until a Linux app opens /dev/videoN (CTRL_STREAM_DEMAND=1) */
+                    publish(uiState.copy(camOn = true, camStreaming = false, camCfg = clean))
+                    CameraStreamer.setStandbyTorch(this, clean.torch && clean.lens == 0)
+                }
+                refreshFgNotif()
+                if (notifyPeer) {
+                    if (torchOnly) sendCamCfgPacket(handle, clean)
+                    else sendCamCmdPacket(handle, true, clean)
+                }
+            } else {
+                camStreamer.stop()
+                CameraStreamer.setStandbyTorch(this, false)
+                publish(uiState.copy(camOn = false, camStreaming = false, camCfg = clean))
+                syncPowerLocks(uiState.micStreaming || uiState.relayStreaming)
+                refreshFgNotif()
+                if (notifyPeer) sendCamCmdPacket(handle, false, clean)
+            }
+        }
+    }
+
+    private fun setCamDemand(handle: Long, active: Boolean) {
+        synchronized(streamLock) {
+            if (sessionHandle != handle) return
+            if (active) {
+                if (!uiState.camOn || uiState.camStreaming) return
+                val cfg = uiState.camCfg
+                if (Build.VERSION.SDK_INT >= 30) {
+                    startFg("Starting Phone Camera…", ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+                }
+                CameraStreamer.setStandbyTorch(this, false)
+                val ok = camStreamer.start(cfg)
+                if (ok) {
+                    publish(uiState.copy(camStreaming = true))
+                    syncPowerLocks(true)
+                    refreshFgNotif()
+                } else {
+                    publish(uiState.copy(camOn = false, camStreaming = false, lastStatus = "Camera busy or permission required"))
+                    syncPowerLocks(uiState.micStreaming || uiState.relayStreaming)
+                    refreshFgNotif()
+                    sendCamCmdPacket(handle, false, cfg)
+                }
+            } else {
+                if (!uiState.camStreaming) return
+                camStreamer.stop()
+                if (uiState.camOn && uiState.camCfg.torch && uiState.camCfg.lens == 0) {
+                    CameraStreamer.setStandbyTorch(this, true)
+                }
+                publish(uiState.copy(camStreaming = false))
+                syncPowerLocks(uiState.micStreaming || uiState.relayStreaming)
+                refreshFgNotif()
+            }
         }
     }
 
@@ -1170,7 +1943,7 @@ class LinkService : Service() {
             .put(NativeBridge.CTRL_HELLO.toByte())
             .put(pct.toByte())
             .put(chg.toByte())
-            .putShort(0x1f)
+            .putShort((0x1f or NativeBridge.CAP_SHORTCUTS or NativeBridge.CAP_MEDIA).toShort())
             .put(name).array()
         NativeBridge.nativeSendReliable(handle, NativeBridge.CH_CONTROL, 0, pkt)
     }
@@ -1178,12 +1951,25 @@ class LinkService : Service() {
     @Synchronized
     private fun disconnectInternal(statusMsg: String, keepFg: Boolean = false) {
         running.set(false)
+        mainHandler.removeCallbacks(trackpadKeepaliveRunnable)
         camStreamer.stop()
+        CameraStreamer.setStandbyTorch(this, false)
         syncPowerLocks(false)
         closeRxFile(delete = true)
-        pendingTx.clear()
+        synchronized(txLock) {
+            txQueue.clear()
+            activeTx = null
+            txBatchDone = 0
+            txBatchTotal = 0
+        }
         val h = sessionHandle
         sessionHandle = 0L
+        if (h != 0L) NativeBridge.nativeWakeUdp(h)
+        val ut = udpThread
+        udpThread = null
+        if (ut != null && ut !== Thread.currentThread()) {
+            try { ut.join(300) } catch (_: Exception) {}
+        }
         try { tcpSocket?.close() } catch (_: Exception) {}
         tcpSocket = null
         try { tcpPfd?.close() } catch (_: Exception) {}
@@ -1195,6 +1981,7 @@ class LinkService : Service() {
                 connecting = false,
                 reconnecting = keepFg && desiredConnected.get(),
                 camCfg = uiState.camCfg,
+                shortcuts = uiState.shortcuts,
                 lastStatus = statusMsg
             )
         )

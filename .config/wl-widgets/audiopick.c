@@ -1,34 +1,38 @@
 /*
  * audiopick — Pure-Wayland PipeWire audio popover & segmented mixer built on wl_card.h
  *
- * Compact mode (left-click): pill-anchored popover — output slider, devices (left-click
- *   switches current output, right-click / hover 'default' sets persistent default),
- *   ALL active MPRIS players with crisp before/after arrows (track skip if supported,
- *   auto-fallback to ±10s seek), header EQ & expand buttons.
- * Full mode (--full): centered OS-native modal with flat Devices | Apps tabs (no underline
- *   bar, no outer pill wrapper), steady window height (zero jump on tab switch), flat
- *   #09090b layout with full-bleed 1px hairlines, floating dropdown pickers (zero layout
- *   shift), and explicit Current vs Default separation via PipeWire metadata.
+ * Unified v4 Grammar (shared 1:1 with wllink Android Media tab):
+ *   - Invariant 2-row NowPlaying atom across Compact Popover & Full Apps:
+ *       Row A: [•] Title — Artist  ···  ⏮  ⏯  ⏭  (honest skip/0:00, dimmed when unavailable)
+ *       Row B: mm:ss ━━━━━──── mm:ss  (2px monochrome hairline, 3px + scrub dot on hover/drag)
+ *   - Compact mode (left-click, 356px): master volume, dot-led output rows, invariant NowPlaying.
+ *   - Full mode (--full, 484px): centered OS-native modal with flat Devices | Apps tabs,
+ *       Design 1 Quiet Sandwich app rows (App · 󰕾 slider · Route ⌄; live % on hover/drag)
+ *       above the invariant NowPlaying atom.
+ *   - Native zero-fork sd-bus MPRIS discovery & control (no playerctl/busctl subshells).
  */
 
 #include "wl_card.h"
+#include <systemd/sd-bus.h>
 #include <sys/wait.h>
 
-#define COMPACT_W   336.0
-#define FULL_W      436.0
-#define PAD_X       16.0
-#define PAD_TOP     12.0
-#define PAD_BOT     12.0
-#define HDR_H       28.0
-#define ROW_H       30.0
-#define APP_H       62.0
-#define APP_MED_H   90.0
-#define REC_H       28.0
-#define PROF_H      30.0
-#define MEDIA_H     30.0
-#define BTN_SZ      24.0
-#define DD_ROW_H    28.0
-#define MAX_CARD_H  620.0
+#define COMPACT_W      356.0
+#define FULL_W         484.0
+#define PAD_X_COMPACT  18.0
+#define PAD_X_FULL     20.0
+#define PAD_TOP        14.0
+#define PAD_BOT        16.0
+#define HDR_H          28.0
+#define ROW_H          30.0
+#define APP_PLAIN_H    48.0
+#define APP_MP_LIVE_H  79.0
+#define APP_MP_SEEK_H  103.0
+#define REC_H          28.0
+#define PROF_H         30.0
+#define BTN_SZ         24.0
+#define MEDIA_BTN_STEP 30.0
+#define DD_ROW_H       28.0
+#define MAX_CARD_H     640.0
 #define MAX_NODES       16
 #define MAX_APPS        20
 #define MAX_APP_STREAMS 8
@@ -54,14 +58,22 @@ typedef struct {
 } FilterMap;
 
 typedef struct {
-    char instance[64];
+    char bus_name[128];
+    char track_id[192];
     char app[48];
     char app_key[48];
     char status[20];
     char title[128];
     char artist[96];
+    bool can_prev;
+    bool can_next;
+    bool can_seek;
+    int64_t pos_ms;
+    int64_t dur_ms;
+    double pos_ref_ms;
     double row_y;
     double prev_x, play_x, next_x;
+    double seek_x, seek_y, seek_w, seek_h;
 } MediaPlayer;
 
 typedef struct {
@@ -80,7 +92,6 @@ typedef struct {
     double sl_x, sl_y, sl_w, sl_h;
     double mu_x, mu_y, mu_w, mu_h;
     double rt_x, rt_y, rt_w, rt_h;
-    double m_row_y, m_prev_x, m_play_x, m_next_x;
 } AppStream;
 
 typedef struct {
@@ -119,6 +130,7 @@ typedef enum {
 typedef struct {
     bool full;
     int tab; /* 0 = Devices, 1 = Apps (used in full mode) */
+    sd_bus *bus;
     double sink_vol;
     bool sink_muted;
     double src_vol;
@@ -178,15 +190,20 @@ typedef struct {
     bool hov_sink_sl, hov_sink_mu, hov_src_sl, hov_src_mu;
     bool hov_eq, hov_mode;
     int hov_media_idx;
-    int hov_media_btn; /* 0=none, 1=prev/-10s, 2=play, 3=next/+10s */
+    int hov_media_btn; /* 0=none, 1=prev/0:00, 2=play, 3=next */
+    int hov_seek_idx;  /* -1=none, else MediaPlayer index */
 
-    int drag_target; /* 0=none, 1=sink, 2=src, 100+i=app i */
+    int drag_target; /* 0=none, 1=sink, 2=src, 100+i=app i vol, 200+m=player m seek */
     double last_cmd_ms;
     double last_user_vol_ms;
     bool sink_vol_dirty;
     bool src_vol_dirty;
     int app_vol_dirty; /* -1 = none */
 } AudioState;
+
+static inline double card_pad_x(const AudioState *s) {
+    return s->full ? PAD_X_FULL : PAD_X_COMPACT;
+}
 
 static void run_bg(char *const argv[]) {
     pid_t p = fork();
@@ -237,8 +254,8 @@ static void norm_app_key(const char *src, char *out, size_t sz) {
     out[k] = '\0';
 }
 
-static void resolve_mpris_app_name(const char *instance, const char *pname, char *out, size_t sz) {
-    const char *inst = strstr(instance, ".instance");
+static void resolve_mpris_app_name(const char *bus_name, const char *identity, char *out, size_t sz) {
+    const char *inst = strstr(bus_name, ".instance");
     if (inst && isdigit((unsigned char)inst[9])) {
         long pid = atol(inst + 9);
         if (pid > 1) {
@@ -261,7 +278,15 @@ static void resolve_mpris_app_name(const char *instance, const char *pname, char
             }
         }
     }
-    snprintf(out, sz, "%.*s", (int)(sz - 1), pname[0] ? pname : instance);
+    if (identity && identity[0]) {
+        snprintf(out, sz, "%.*s", (int)(sz - 1), identity);
+        return;
+    }
+    const char *short_n = bus_name;
+    if (strncmp(bus_name, "org.mpris.MediaPlayer2.", 23) == 0) short_n = bus_name + 23;
+    snprintf(out, sz, "%.*s", (int)(sz - 1), short_n);
+    char *dot = strchr(out, '.');
+    if (dot) *dot = '\0';
 }
 
 static void clean_device_name(char *s) {
@@ -517,28 +542,188 @@ static void refresh_audio_nodes(AudioState *s) {
     }
 }
 
+static bool query_mpris_player(sd_bus *bus, const char *bus_name, MediaPlayer *mp) {
+    memset(mp, 0, sizeof(*mp));
+    snprintf(mp->bus_name, sizeof(mp->bus_name), "%.127s", bus_name);
+
+    char *identity = NULL;
+    (void)sd_bus_get_property_string(bus, bus_name, "/org/mpris/MediaPlayer2",
+                                     "org.mpris.MediaPlayer2", "Identity", NULL, &identity);
+
+    char *status = NULL;
+    int r = sd_bus_get_property_string(bus, bus_name, "/org/mpris/MediaPlayer2",
+                                       "org.mpris.MediaPlayer2.Player", "PlaybackStatus",
+                                       NULL, &status);
+    if (r < 0) {
+        free(identity);
+        return false;
+    }
+    snprintf(mp->status, sizeof(mp->status), "%.19s", status ? status : "Stopped");
+    free(status);
+
+    int can_p = 0, can_n = 0, can_s = 0;
+    (void)sd_bus_get_property_trivial(bus, bus_name, "/org/mpris/MediaPlayer2",
+                                      "org.mpris.MediaPlayer2.Player", "CanGoPrevious",
+                                      NULL, 'b', &can_p);
+    (void)sd_bus_get_property_trivial(bus, bus_name, "/org/mpris/MediaPlayer2",
+                                      "org.mpris.MediaPlayer2.Player", "CanGoNext",
+                                      NULL, 'b', &can_n);
+    (void)sd_bus_get_property_trivial(bus, bus_name, "/org/mpris/MediaPlayer2",
+                                      "org.mpris.MediaPlayer2.Player", "CanSeek",
+                                      NULL, 'b', &can_s);
+    mp->can_prev = (can_p != 0);
+    mp->can_next = (can_n != 0);
+    mp->can_seek = (can_s != 0);
+
+    int64_t pos_us = 0;
+    if (sd_bus_get_property_trivial(bus, bus_name, "/org/mpris/MediaPlayer2",
+                                    "org.mpris.MediaPlayer2.Player", "Position",
+                                    NULL, 'x', &pos_us) >= 0 && pos_us > 0) {
+        mp->pos_ms = pos_us / 1000LL;
+    }
+    mp->pos_ref_ms = wl_now_ms();
+
+    sd_bus_message *reply = NULL;
+    r = sd_bus_get_property(bus, bus_name, "/org/mpris/MediaPlayer2",
+                            "org.mpris.MediaPlayer2.Player", "Metadata",
+                            NULL, &reply, "a{sv}");
+    if (r >= 0 && reply) {
+        if (sd_bus_message_enter_container(reply, 'a', "{sv}") > 0) {
+            while (sd_bus_message_enter_container(reply, 'e', "sv") > 0) {
+                const char *key = NULL;
+                if (sd_bus_message_read_basic(reply, 's', &key) > 0 && key) {
+                    if (strcmp(key, "xesam:title") == 0) {
+                        if (sd_bus_message_enter_container(reply, 'v', "s") > 0) {
+                            const char *t = NULL;
+                            if (sd_bus_message_read_basic(reply, 's', &t) > 0 && t) {
+                                snprintf(mp->title, sizeof(mp->title), "%.127s", t);
+                            }
+                            sd_bus_message_exit_container(reply);
+                        } else {
+                            sd_bus_message_skip(reply, "v");
+                        }
+                    } else if (strcmp(key, "xesam:artist") == 0) {
+                        const char *contents = NULL;
+                        char type = 0;
+                        if (sd_bus_message_peek_type(reply, &type, &contents) > 0 &&
+                            type == 'v' && contents && strcmp(contents, "as") == 0) {
+                            if (sd_bus_message_enter_container(reply, 'v', "as") > 0) {
+                                if (sd_bus_message_enter_container(reply, 'a', "s") > 0) {
+                                    const char *a = NULL;
+                                    size_t pos = 0;
+                                    while (sd_bus_message_read_basic(reply, 's', &a) > 0 && a && a[0]) {
+                                        if (pos > 0 && pos + 2 < sizeof(mp->artist)) {
+                                            mp->artist[pos++] = ',';
+                                            mp->artist[pos++] = ' ';
+                                        }
+                                        size_t al = strlen(a);
+                                        if (pos + al >= sizeof(mp->artist)) al = sizeof(mp->artist) - 1 - pos;
+                                        memcpy(mp->artist + pos, a, al);
+                                        pos += al;
+                                        mp->artist[pos] = '\0';
+                                    }
+                                    sd_bus_message_exit_container(reply);
+                                }
+                                sd_bus_message_exit_container(reply);
+                            }
+                        } else if (type == 'v' && contents && strcmp(contents, "s") == 0) {
+                            if (sd_bus_message_enter_container(reply, 'v', "s") > 0) {
+                                const char *a = NULL;
+                                if (sd_bus_message_read_basic(reply, 's', &a) > 0 && a) {
+                                    snprintf(mp->artist, sizeof(mp->artist), "%.95s", a);
+                                }
+                                sd_bus_message_exit_container(reply);
+                            }
+                        } else {
+                            sd_bus_message_skip(reply, "v");
+                        }
+                    } else if (strcmp(key, "mpris:length") == 0) {
+                        const char *contents = NULL;
+                        char type = 0;
+                        if (sd_bus_message_peek_type(reply, &type, &contents) > 0 &&
+                            type == 'v' && contents && (strcmp(contents, "x") == 0 || strcmp(contents, "t") == 0)) {
+                            if (sd_bus_message_enter_container(reply, 'v', contents) > 0) {
+                                if (contents[0] == 'x') {
+                                    int64_t us = 0;
+                                    if (sd_bus_message_read_basic(reply, 'x', &us) > 0 && us > 0) mp->dur_ms = us / 1000LL;
+                                } else {
+                                    uint64_t us = 0;
+                                    if (sd_bus_message_read_basic(reply, 't', &us) > 0 && us > 0) mp->dur_ms = (int64_t)(us / 1000ULL);
+                                }
+                                sd_bus_message_exit_container(reply);
+                            }
+                        } else {
+                            sd_bus_message_skip(reply, "v");
+                        }
+                    } else if (strcmp(key, "mpris:trackid") == 0) {
+                        const char *contents = NULL;
+                        char type = 0;
+                        if (sd_bus_message_peek_type(reply, &type, &contents) > 0 &&
+                            type == 'v' && contents && (strcmp(contents, "o") == 0 || strcmp(contents, "s") == 0)) {
+                            if (sd_bus_message_enter_container(reply, 'v', contents) > 0) {
+                                const char *tid = NULL;
+                                if (sd_bus_message_read_basic(reply, contents[0], &tid) > 0 && tid) {
+                                    snprintf(mp->track_id, sizeof(mp->track_id), "%.191s", tid);
+                                }
+                                sd_bus_message_exit_container(reply);
+                            }
+                        } else {
+                            sd_bus_message_skip(reply, "v");
+                        }
+                    } else {
+                        sd_bus_message_skip(reply, "v");
+                    }
+                }
+                sd_bus_message_exit_container(reply);
+            }
+            sd_bus_message_exit_container(reply);
+        }
+        sd_bus_message_unref(reply);
+    }
+
+    if (mp->dur_ms > 0 && mp->pos_ms > mp->dur_ms) mp->pos_ms = mp->dur_ms;
+    resolve_mpris_app_name(bus_name, identity, mp->app, sizeof(mp->app));
+    norm_app_key(mp->app, mp->app_key, sizeof(mp->app_key));
+    free(identity);
+    return mp->title[0] != '\0' || strcmp(mp->status, "Playing") == 0;
+}
+
 static void refresh_mpris(AudioState *s) {
     s->nplayers = 0;
-    FILE *fp = popen("playerctl -a metadata --format '{{playerInstance}}\t{{playerName}}\t{{status}}\t{{title}}\t{{artist}}' 2>/dev/null", "r");
-    if (!fp) return;
-    char line[512];
-    while (s->nplayers < MAX_PLAYERS && fgets(line, sizeof(line), fp)) {
-        line[strcspn(line, "\r\n")] = '\0';
-        char *t1 = strchr(line, '\t'); if (!t1) continue; *t1++ = '\0';
-        char *t2 = strchr(t1, '\t');   if (!t2) continue; *t2++ = '\0';
-        char *t3 = strchr(t2, '\t');   if (!t3) continue; *t3++ = '\0';
-        char *t4 = strchr(t3, '\t');   if (!t4) continue; *t4++ = '\0';
-        if (!t3[0]) continue;
-        MediaPlayer *m = &s->players[s->nplayers++];
-        memset(m, 0, sizeof(*m));
-        snprintf(m->instance, sizeof(m->instance), "%.63s", line);
-        resolve_mpris_app_name(line, t1, m->app, sizeof(m->app));
-        norm_app_key(m->app, m->app_key, sizeof(m->app_key));
-        snprintf(m->status, sizeof(m->status), "%.19s", t2);
-        snprintf(m->title, sizeof(m->title), "%.127s", t3);
-        snprintf(m->artist, sizeof(m->artist), "%.95s", t4);
+    if (!s->bus) return;
+    char **names = NULL;
+    if (sd_bus_list_names(s->bus, &names, NULL) < 0 || !names) return;
+    for (char **p = names; *p && s->nplayers < MAX_PLAYERS; p++) {
+        if (strncmp(*p, "org.mpris.MediaPlayer2.", 23) != 0) continue;
+        if (strcmp(*p, "org.mpris.MediaPlayer2.playerctld") == 0) continue;
+        MediaPlayer tmp;
+        if (query_mpris_player(s->bus, *p, &tmp)) {
+            s->players[s->nplayers++] = tmp;
+        }
     }
-    pclose(fp);
+    for (char **p = names; *p; p++) free(*p);
+    free(names);
+}
+
+static int64_t media_current_pos_ms(const MediaPlayer *mp, double now_ms, bool dragging) {
+    int64_t pos = mp->pos_ms;
+    if (!dragging && strcmp(mp->status, "Playing") == 0 && now_ms > mp->pos_ref_ms) {
+        pos += (int64_t)(now_ms - mp->pos_ref_ms);
+    }
+    if (pos < 0) pos = 0;
+    if (mp->dur_ms > 0 && pos > mp->dur_ms) pos = mp->dur_ms;
+    return pos;
+}
+
+static void format_mmss(int64_t ms, char *out, size_t sz) {
+    if (ms < 0) ms = 0;
+    int64_t sec = ms / 1000LL;
+    if (sec > 359999LL) sec = 359999LL;
+    unsigned int h = (unsigned int)(sec / 3600LL);
+    unsigned int m = (unsigned int)((sec % 3600LL) / 60LL);
+    unsigned int s = (unsigned int)(sec % 60LL);
+    if (h > 0) snprintf(out, sz, "%u:%02u:%02u", h, m, s);
+    else snprintf(out, sz, "%02u:%02u", m, s);
 }
 
 static void refresh_streams_and_cards(AudioState *s) {
@@ -790,21 +975,26 @@ static double calc_devices_h(const AudioState *s) {
     if (s->ncards > 0) {
         h += 10.0 + 1.0 + 12.0 + 22.0 + s->ncards * (PROF_H + 2.0);
     }
-    return h;
+    return h + 14.0;
 }
 
 static double calc_apps_h(const AudioState *s) {
-    double h = 12.0;
+    double h = 0.0;
     if (s->napps == 0) {
-        h += 32.0;
+        h += 48.0;
     } else {
         for (int i = 0; i < s->napps; i++) {
-            if (i > 0) h += 10.0 + 1.0 + 12.0;
-            h += (s->apps[i].mp_idx >= 0) ? APP_MED_H : APP_H;
+            if (i > 0) h += 1.0;
+            const AppStream *a = &s->apps[i];
+            if (a->mp_idx >= 0 && a->mp_idx < s->nplayers) {
+                h += (s->players[a->mp_idx].dur_ms > 0) ? APP_MP_SEEK_H : APP_MP_LIVE_H;
+            } else {
+                h += APP_PLAIN_H;
+            }
         }
     }
     if (s->nrecs > 0) {
-        h += 10.0 + 1.0 + 12.0 + 20.0 + s->nrecs * REC_H;
+        h += 1.0 + 18.0 + 22.0 + s->nrecs * REC_H + 14.0;
     }
     return h;
 }
@@ -815,17 +1005,24 @@ static void sync_size(WlCard *card, AudioState *s) {
     double card_h;
 
     if (!s->full) {
-        double bh = 30.0; /* output slider */
+        double bh = 32.0; /* output slider + breathing gap */
         int ns = s->nsinks > 0 ? s->nsinks : 1;
         bh += ns * (ROW_H + 2.0);
         if (s->nplayers > 0) {
-            bh += 14.0 + s->nplayers * (MEDIA_H + 2.0);
+            bh += 12.0 + 1.0; /* breathing gap + divider */
+            for (int i = 0; i < s->nplayers; i++) {
+                double ph = (s->players[i].dur_ms > 0) ? 68.0 : 44.0;
+                if (i > 0) bh += 1.0;
+                bh += ph;
+            }
+        } else {
+            bh += 8.0;
         }
         s->content_h = bh;
-        s->body_y = PAD_TOP + HDR_H + 2.0;
-        double ideal_h = s->body_y + bh + PAD_BOT;
+        s->body_y = PAD_TOP + HDR_H + 6.0;
+        double ideal_h = s->body_y + bh;
         card_h = ideal_h > MAX_CARD_H ? MAX_CARD_H : ideal_h;
-        s->body_h = card_h - s->body_y - PAD_BOT;
+        s->body_h = card_h - s->body_y;
     } else {
         double dev_h = calc_devices_h(s);
         double app_h = calc_apps_h(s);
@@ -833,10 +1030,10 @@ static void sync_size(WlCard *card, AudioState *s) {
         double steady_bh = fmax(dev_h, app_h);
         if (steady_bh < 220.0) steady_bh = 220.0;
         s->content_h = (s->tab == 0) ? dev_h : app_h;
-        s->body_y = PAD_TOP + HDR_H + 8.0;
-        double ideal_h = s->body_y + steady_bh + PAD_BOT;
+        s->body_y = PAD_TOP + HDR_H + 10.0;
+        double ideal_h = s->body_y + steady_bh;
         card_h = ideal_h > MAX_CARD_H ? MAX_CARD_H : ideal_h;
-        s->body_h = card_h - s->body_y - PAD_BOT;
+        s->body_h = card_h - s->body_y;
     }
 
     s->max_scroll = (s->content_h > s->body_h) ? (s->content_h - s->body_h) : 0.0;
@@ -848,7 +1045,11 @@ static void sync_size(WlCard *card, AudioState *s) {
     wl_card_set_size(card, w, card_h);
 }
 
-static void set_wpctl_vol(const char *target, double vol) {
+static void set_wpctl_vol(const char *target, double vol, bool unmute) {
+    if (unmute) {
+        char *mu[] = { "wpctl", "set-mute", (char *)target, "0", NULL };
+        run_wait(mu);
+    }
     char vbuf[16];
     snprintf(vbuf, sizeof(vbuf), "%.2f", vol);
     char *argv[] = { "wpctl", "set-volume", "-l", "1.5", (char *)target, vbuf, NULL };
@@ -867,14 +1068,19 @@ static void sync_default_src_vol_cache(AudioState *s, double vol, bool muted) {
     }
 }
 
-static void set_app_vol(const AppStream *a, double vol) {
+static void set_app_vol(const AppStream *a, double vol, bool unmute) {
     char vb[16];
     snprintf(vb, sizeof(vb), "%.2f", vol);
     save_app_meta("vol", a->app_key, vb);
+    if (unmute) save_app_meta("mute", a->app_key, "false");
     for (int k = 0; k < a->nstreams; k++) {
         if (a->ids[k] >= 0) {
             char idb[16], pct[16];
             snprintf(idb, sizeof(idb), "%d", a->ids[k]);
+            if (unmute) {
+                char *mu[] = { "pactl", "set-sink-input-mute", idb, "0", NULL };
+                run_wait(mu);
+            }
             snprintf(pct, sizeof(pct), "%d%%", (int)llround(vol * 100.0));
             char *argv[] = { "pactl", "set-sink-input-volume", idb, pct, NULL };
             run_wait(argv);
@@ -898,12 +1104,13 @@ static void open_dropdown(WlCard *card, AudioState *s, DropdownKind kind, int ta
     s->dd_target = target;
     s->dd_nitems = nitems;
     s->dd_hov = -1;
+    double px = card_pad_x(s);
     s->dd_w = min_w < 192.0 ? 192.0 : min_w;
-    if (s->dd_w > card->card_w - 2.0 * PAD_X) s->dd_w = card->card_w - 2.0 * PAD_X;
+    if (s->dd_w > card->card_w - 2.0 * px) s->dd_w = card->card_w - 2.0 * px;
     s->dd_h = nitems * DD_ROW_H + 8.0;
     s->dd_x = anchor_x;
-    if (s->dd_x + s->dd_w > card->card_w - PAD_X) s->dd_x = card->card_w - PAD_X - s->dd_w;
-    if (s->dd_x < PAD_X) s->dd_x = PAD_X;
+    if (s->dd_x + s->dd_w > card->card_w - px) s->dd_x = card->card_w - px - s->dd_w;
+    if (s->dd_x < px) s->dd_x = px;
 
     double below = anchor_y + anchor_h + 4.0;
     if (below + s->dd_h <= card->card_h - 6.0) s->dd_y = below;
@@ -913,36 +1120,37 @@ static void open_dropdown(WlCard *card, AudioState *s, DropdownKind kind, int ta
 static void cb_before_loop(WlCard *card, void *ud) {
     AudioState *s = (AudioState *)ud;
     s->app_vol_dirty = -1;
+    if (!s->bus) (void)sd_bus_open_user(&s->bus);
     refresh_audio_nodes(s);
     refresh_mpris(s);
     refresh_streams_and_cards(s);
     sync_size(card, s);
-    card->tick_ms = 650;
+    card->tick_ms = 500;
 }
 
 static void flush_pending_vol(WlCard *card, AudioState *s) {
     double now = wl_now_ms();
     if (s->sink_vol_dirty) {
         s->sink_vol_dirty = false;
-        set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol);
+        set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol, !s->sink_muted && s->sink_vol > 0.005);
         s->last_cmd_ms = wl_now_ms();
         s->last_user_vol_ms = s->last_cmd_ms;
     }
     if (s->src_vol_dirty) {
         s->src_vol_dirty = false;
-        set_wpctl_vol("@DEFAULT_AUDIO_SOURCE@", s->src_vol);
+        set_wpctl_vol("@DEFAULT_AUDIO_SOURCE@", s->src_vol, !s->src_muted && s->src_vol > 0.005);
         s->last_cmd_ms = wl_now_ms();
         s->last_user_vol_ms = s->last_cmd_ms;
     }
     if (s->app_vol_dirty >= 0 && s->app_vol_dirty < s->napps) {
         int idx = s->app_vol_dirty;
         s->app_vol_dirty = -1;
-        set_app_vol(&s->apps[idx], s->apps[idx].vol);
+        set_app_vol(&s->apps[idx], s->apps[idx].vol, !s->apps[idx].muted && s->apps[idx].vol > 0.005);
         s->last_cmd_ms = wl_now_ms();
         s->last_user_vol_ms = s->last_cmd_ms;
     }
     (void)now;
-    card->tick_ms = 650;
+    card->tick_ms = 500;
 }
 
 static void cb_tick(WlCard *card, void *ud) {
@@ -963,9 +1171,17 @@ static void cb_tick(WlCard *card, void *ud) {
         if (s->full) refresh_streams_and_cards(s);
         if (s->nplayers != prev_n || s->napps != prev_a) sync_size(card, s);
         redraw = true;
-    } else if (++s->tick_count % 3 == 0 && s->nplayers > 0) {
+    } else if (++s->tick_count % 5 == 0 && s->nplayers > 0) {
         refresh_mpris(s);
         redraw = true;
+    } else if (s->nplayers > 0) {
+        /* Smooth local 1-2 Hz timeline advance while playing — zero D-Bus calls */
+        for (int i = 0; i < s->nplayers; i++) {
+            if (strcmp(s->players[i].status, "Playing") == 0 && s->players[i].dur_ms > 0) {
+                redraw = true;
+                break;
+            }
+        }
     }
 
     if (now - s->last_user_vol_ms >= 900.0) {
@@ -997,6 +1213,120 @@ static void draw_full_hairline(WlCard *card, cairo_t *cr, double y) {
     cairo_line_to(cr, card->card_w - 1.0, py);
     cairo_stroke(cr);
     cairo_restore(cr);
+}
+
+static void draw_inset_hairline(WlCard *card, cairo_t *cr, double x, double y, double w) {
+    double py = floor(y) + 0.5;
+    cairo_save(cr);
+    wl_set_color(cr, card->theme.surface_hover);
+    cairo_set_line_width(cr, 1.0);
+    cairo_move_to(cr, x, py);
+    cairo_line_to(cr, x + w, py);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+}
+
+/* Monochrome 2px hairline timeline seekbar (expands to 3px + white scrub dot on hover/drag) */
+static void draw_seekbar(WlCard *card, cairo_t *cr, MediaPlayer *mp,
+                         double x, double cy, double w, bool playing, bool hot, double now_ms, bool dragging) {
+    const WlTheme *t = &card->theme;
+    int64_t pos = media_current_pos_ms(mp, now_ms, dragging);
+    int64_t dur = mp->dur_ms;
+    double frac = (dur > 0) ? ((double)pos / (double)dur) : 0.0;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+
+    char t_cur[16], t_tot[16];
+    format_mmss(pos, t_cur, sizeof(t_cur));
+    format_mmss(dur, t_tot, sizeof(t_tot));
+
+    WlColor c_cur = playing ? (WlColor){ 0xa1/255.0, 0xa1/255.0, 0xaa/255.0, 1.0 } : t->muted;
+    wl_draw_text(card, cr, t_cur, x, cy, 9.5, false, c_cur, WL_ALIGN_LEFT);
+    wl_draw_text(card, cr, t_tot, x + w, cy, 9.5, false, t->muted, WL_ALIGN_RIGHT);
+
+    double lbl_w = (dur >= 3600000LL) ? 50.0 : 40.0;
+    double bx = x + lbl_w;
+    double bw = w - 2.0 * lbl_w;
+    if (bw < 24.0) bw = 24.0;
+    mp->seek_x = bx;
+    mp->seek_w = bw;
+    mp->seek_y = cy - 9.0;
+    mp->seek_h = 18.0;
+
+    bool show_hot = hot && mp->can_seek;
+    double th = show_hot ? 3.0 : 2.0;
+    double r = th * 0.5;
+    wl_rounded_rect(cr, bx, cy - r, bw, th, r);
+    wl_set_color(cr, t->border);
+    cairo_fill(cr);
+
+    double fw = bw * frac;
+    if (fw > 1.0) {
+        WlColor fill = playing
+            ? (WlColor){ 0xd4/255.0, 0xd4/255.0, 0xd8/255.0, 1.0 }
+            : (WlColor){ 0x52/255.0, 0x52/255.0, 0x5b/255.0, 1.0 };
+        wl_rounded_rect(cr, bx, cy - r, fw, th, r);
+        wl_set_color(cr, fill);
+        cairo_fill(cr);
+    }
+    if (show_hot) {
+        wl_draw_dot(cr, bx + fw, cy, 3.6, t->fg_bright);
+    }
+}
+
+static void draw_media_btn_honest(WlCard *card, cairo_t *cr, const char *glyph,
+                                  double x, double y, double gsize, bool enabled, bool hovered, bool active) {
+    const WlTheme *t = &card->theme;
+    if (!enabled) {
+        WlColor dis = { 0x3f/255.0, 0x3f/255.0, 0x46/255.0, 1.0 };
+        wl_draw_icon(card, cr, glyph, x + BTN_SZ * 0.5, y + BTN_SZ * 0.5, gsize, false, dis);
+        return;
+    }
+    if (hovered) {
+        wl_rounded_rect(cr, x, y, BTN_SZ, BTN_SZ, t->inner_radius);
+        wl_set_color(cr, t->surface_hover);
+        cairo_fill(cr);
+    }
+    WlColor col = active ? t->accent : (hovered ? t->fg_bright : t->fg);
+    wl_draw_icon(card, cr, glyph, x + BTN_SZ * 0.5, y + BTN_SZ * 0.5, gsize, false, col);
+}
+
+/* Invariant 2-row NowPlaying atom (identical across Topbar Popover and Centered Modal Apps) */
+static double draw_now_playing_atom(WlCard *card, cairo_t *cr, MediaPlayer *mp, int mp_idx,
+                                    AudioState *s, double x, double cy_title, double w, double now_ms) {
+    const WlTheme *t = &card->theme;
+    bool playing = (strcmp(mp->status, "Playing") == 0);
+    bool prev_en = mp->can_prev || mp->can_seek;
+    bool next_en = mp->can_next;
+
+    mp->row_y  = cy_title - 13.0;
+    mp->next_x = x + w - BTN_SZ;
+    mp->play_x = mp->next_x - MEDIA_BTN_STEP;
+    mp->prev_x = mp->play_x - MEDIA_BTN_STEP;
+    double my0 = cy_title - BTN_SZ * 0.5;
+    bool r_hov = (s->hov_media_idx == mp_idx);
+
+    draw_media_btn_honest(card, cr, "󰒮", mp->prev_x, my0, 13.0, prev_en, r_hov && s->hov_media_btn == 1, false);
+    draw_media_btn_honest(card, cr, playing ? "󰏤" : "󰐊", mp->play_x, my0, 13.5, true, r_hov && s->hov_media_btn == 2, playing);
+    draw_media_btn_honest(card, cr, "󰒭", mp->next_x, my0, 13.0, next_en, r_hov && s->hov_media_btn == 3, false);
+
+    if (playing) wl_draw_dot(cr, x + 4.0, cy_title, 2.5, t->accent);
+    char mtxt[256];
+    if (mp->artist[0]) snprintf(mtxt, sizeof(mtxt), "%.127s — %.95s", mp->title, mp->artist);
+    else snprintf(mtxt, sizeof(mtxt), "%.127s", mp->title[0] ? mp->title : (playing ? "Playing" : "Paused"));
+    double tx = playing ? (x + 15.0) : x;
+    wl_draw_text_ellipsis(card, cr, mtxt, tx, cy_title, mp->prev_x - tx - 10.0,
+                          11.0, false, playing ? t->fg : t->muted);
+
+    if (mp->dur_ms > 0) {
+        double cy_seek = cy_title + 24.0;
+        bool sk_drag = (s->drag_target == 200 + mp_idx);
+        bool sk_hot  = (s->hov_seek_idx == mp_idx || sk_drag);
+        draw_seekbar(card, cr, mp, x, cy_seek, w, playing, sk_hot, now_ms, sk_drag);
+        return cy_seek + 23.0;
+    }
+    mp->seek_w = 0.0;
+    return cy_title + 23.0;
 }
 
 static void draw_dropdown(WlCard *card, cairo_t *cr, AudioState *s) {
@@ -1081,8 +1411,16 @@ static void draw_device_row(WlCard *card, cairo_t *cr, AudioNode *n, double x, d
 static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     AudioState *s = (AudioState *)ud;
     const WlTheme *t = &card->theme;
-    double x = PAD_X, w = card->card_w - 2.0 * PAD_X;
+    double px = card_pad_x(s);
+    double x = px, w = card->card_w - 2.0 * px;
     double hy = PAD_TOP + HDR_H * 0.5;
+    double now_ms = wl_now_ms();
+
+    /* Reset player hitboxes for current view */
+    for (int i = 0; i < s->nplayers; i++) {
+        s->players[i].row_y = -1e6;
+        s->players[i].seek_w = 0.0;
+    }
 
     /* ---- Header ---- */
     s->mode_x = x + w - BTN_SZ;
@@ -1090,17 +1428,17 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     s->mode_y = s->eq_y = hy - BTN_SZ * 0.5;
 
     if (!s->full) {
-        wl_draw_text(card, cr, "Audio", x + 2.0, hy, 13.0, true, t->fg_bright, WL_ALIGN_LEFT);
+        wl_draw_text(card, cr, "Audio", x, hy, 12.5, true, t->fg_bright, WL_ALIGN_LEFT);
         char pct[16];
         if (s->sink_muted) snprintf(pct, sizeof(pct), "muted");
         else snprintf(pct, sizeof(pct), "%d%%", (int)llround(s->sink_vol * 100.0));
         WlColor pcol = s->sink_muted ? t->muted : (s->sink_vol > 1.005 ? t->accent : t->fg);
-        wl_draw_text(card, cr, pct, s->eq_x - 8.0, hy, 12.0, !s->sink_muted, pcol, WL_ALIGN_RIGHT);
+        wl_draw_text(card, cr, pct, s->eq_x - 8.0, hy, 11.5, !s->sink_muted, pcol, WL_ALIGN_RIGHT);
     } else {
         /* Flat Void Rose tabs matching Waybar #workspaces & syspick presets (zero outer pill, zero underline) */
         double th = 24.0, ty = hy - th * 0.5;
         s->tab_dev_x = x; s->tab_dev_y = ty; s->tab_dev_w = 72.0; s->tab_dev_h = th;
-        s->tab_app_x = x + 76.0; s->tab_app_y = ty; s->tab_app_w = 54.0; s->tab_app_h = th;
+        s->tab_app_x = x + 76.0; s->tab_app_y = ty; s->tab_app_w = 56.0; s->tab_app_h = th;
 
         bool d_act = (s->tab == 0), d_hot = (s->hov_tab == 0);
         if (d_act || d_hot) {
@@ -1134,17 +1472,17 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     double y = s->body_y - s->scroll_y;
 
     if (!s->full) {
-        /* ==== COMPACT POPOVER ==== */
-        s->sink_mu_x = x; s->sink_mu_y = y; s->sink_mu_w = 24.0; s->sink_mu_h = 24.0;
+        /* ==== 1 · COMPACT TOPBAR POPOVER (356px) ==== */
+        s->sink_mu_x = x - 5.0; s->sink_mu_y = y; s->sink_mu_w = 24.0; s->sink_mu_h = 24.0;
         wl_draw_row_bg(card, cr, s->sink_mu_x, s->sink_mu_y, s->sink_mu_w, s->sink_mu_h, s->hov_sink_mu);
         const char *vi = s->sink_muted ? "󰖁" : (s->sink_vol > 0.5 ? "󰕾" : (s->sink_vol > 0.01 ? "󰖀" : "󰕿"));
-        wl_draw_icon(card, cr, vi, s->sink_mu_x + 12.0, y + 12.0, 13.5, false, s->sink_muted ? t->muted : t->fg_bright);
+        wl_draw_icon(card, cr, vi, s->sink_mu_x + 12.0, y + 12.0, 13.0, false, s->sink_muted ? t->muted : t->fg_bright);
 
-        s->sink_sl_x = x + 30.0; s->sink_sl_y = y; s->sink_sl_w = w - 30.0; s->sink_sl_h = 24.0;
+        s->sink_sl_x = x + 22.0; s->sink_sl_y = y; s->sink_sl_w = w - 22.0; s->sink_sl_h = 24.0;
         wl_draw_slider(card, cr, s->sink_sl_x, s->sink_sl_y, s->sink_sl_w, s->sink_sl_h,
                        s->sink_vol > 1.0 ? 1.0 : s->sink_vol, s->sink_muted,
                        s->hov_sink_sl || s->drag_target == 1);
-        y += 30.0;
+        y += 32.0;
 
         if (s->nsinks == 0) {
             wl_draw_text(card, cr, "No output devices", x + 10.0, y + ROW_H * 0.5, 12.0, false, t->muted, WL_ALIGN_LEFT);
@@ -1159,31 +1497,16 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
         }
 
         if (s->nplayers > 0) {
-            y += 6.0;
-            wl_draw_divider(card, cr, x, y, w);
-            y += 8.0;
+            y += 12.0;
+            draw_full_hairline(card, cr, y);
+            y += 1.0;
             for (int i = 0; i < s->nplayers; i++) {
-                MediaPlayer *mp = &s->players[i];
-                mp->row_y = y;
-                double cy = y + MEDIA_H * 0.5;
-                bool playing = (strcmp(mp->status, "Playing") == 0);
-
-                mp->next_x = x + w - BTN_SZ;
-                mp->play_x = mp->next_x - BTN_SZ - 1.0;
-                mp->prev_x = mp->play_x - BTN_SZ - 1.0;
-                double my0 = cy - BTN_SZ * 0.5;
-                bool r_hov = (s->hov_media_idx == i);
-                wl_draw_icon_btn(card, cr, "󰒮", mp->prev_x, my0, BTN_SZ, 13.0, r_hov && s->hov_media_btn == 1, false);
-                wl_draw_icon_btn(card, cr, playing ? "󰏤" : "󰐊", mp->play_x, my0, BTN_SZ, 13.5, r_hov && s->hov_media_btn == 2, playing);
-                wl_draw_icon_btn(card, cr, "󰒭", mp->next_x, my0, BTN_SZ, 13.0, r_hov && s->hov_media_btn == 3, false);
-
-                if (playing) wl_draw_dot(cr, x + 10.0, cy, 2.5, t->accent);
-                char mtxt[216];
-                if (mp->artist[0]) snprintf(mtxt, sizeof(mtxt), "%s — %s", mp->title, mp->artist);
-                else snprintf(mtxt, sizeof(mtxt), "%s", mp->title);
-                wl_draw_text_ellipsis(card, cr, mtxt, x + 22.0, cy, mp->prev_x - (x + 22.0) - 8.0,
-                                      11.5, playing, playing ? t->fg_bright : t->fg);
-                y += MEDIA_H + 2.0;
+                if (i > 0) {
+                    draw_inset_hairline(card, cr, x, y, w);
+                    y += 1.0;
+                }
+                double next_y = draw_now_playing_atom(card, cr, &s->players[i], i, s, x, y + 22.0, w, now_ms);
+                y = (i + 1 < s->nplayers) ? (next_y - 3.0) : next_y;
             }
         }
     } else if (s->tab == 0) {
@@ -1290,103 +1613,96 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
             }
         }
     } else {
-        /* ==== FULL MODE · TAB 1: APPS (flat on #09090b, zero grey sub-cards, floating route pickers) ==== */
-        y += 12.0;
-
+        /* ==== 2 · FULL MODE · TAB 1: APPS (Design 1 Quiet Sandwich + Invariant NowPlaying) ==== */
         if (s->napps == 0) {
-            wl_draw_text(card, cr, "No active apps", x + 2.0, y + 14.0, 12.0, false, t->muted, WL_ALIGN_LEFT);
-            y += 32.0;
+            wl_draw_text(card, cr, "No active apps", x, y + 24.0, 12.0, false, t->muted, WL_ALIGN_LEFT);
+            y += 48.0;
         } else {
+            double app_col = 94.0;
+            double rt_col  = 106.0;
+            double gap_l   = 22.0;
+            double gap_r   = 26.0;
+            double mid_x   = x + app_col + gap_l;
+            double mid_w   = w - app_col - rt_col - gap_l - gap_r;
+
             for (int i = 0; i < s->napps; i++) {
                 if (i > 0) {
-                    y += 10.0;
                     draw_full_hairline(card, cr, y);
-                    y += 13.0;
+                    y += 1.0;
                 }
                 AppStream *a = &s->apps[i];
                 a->block_y = y;
                 bool has_mp = (a->mp_idx >= 0 && a->mp_idx < s->nplayers);
 
-                double r1y = y + 11.0;
-                wl_draw_text_ellipsis(card, cr, a->name, x + 2.0, r1y, w - 210.0, 12.0, true,
+                /* Row 1: 3 calm aligned columns — [App Name] · [󰕾 slider] · [Route ⌄ | live %] */
+                double r1y = y + 24.0;
+                wl_draw_text_ellipsis(card, cr, a->name, x, r1y, app_col, 12.0, true,
                                       a->muted ? t->muted : t->fg_bright);
 
-                /* Quiet inline floating-picker trigger: <sink> ⌄ (dimmed when default, bold bright when pinned) */
-                const char *sname = sink_name_for_idx(s, a->sink_idx);
-                bool dd_open = (s->dd_kind == DD_APP_SINK && s->dd_target == i);
-                bool rt_hot = (s->hov_app_rt == i || dd_open);
+                a->mu_x = mid_x - 5.0; a->mu_y = r1y - 12.0; a->mu_w = 24.0; a->mu_h = 24.0;
+                wl_draw_row_bg(card, cr, a->mu_x, a->mu_y, a->mu_w, a->mu_h, s->hov_app_mu == i);
+                wl_draw_icon(card, cr, a->muted ? "󰖁" : "󰕾", a->mu_x + 12.0, r1y, 12.0, false,
+                             a->muted ? t->muted : t->fg);
 
-                cairo_text_extents_t r_ext;
-                cairo_set_font_face(cr, a->pinned ? card->font_bold : card->font_reg);
-                cairo_set_font_size(cr, 11.0);
-                cairo_text_extents(cr, sname, &r_ext);
-                double trig_w = r_ext.x_advance + 28.0;
-                if (trig_w > 210.0) trig_w = 210.0;
-                if (trig_w < 84.0) trig_w = 84.0;
-                a->rt_w = trig_w; a->rt_h = 22.0;
-                a->rt_x = x + w - a->rt_w; a->rt_y = r1y - 11.0;
-                if (rt_hot) {
-                    wl_draw_row_bg(card, cr, a->rt_x, a->rt_y, a->rt_w, a->rt_h, true);
+                bool sl_hot = (s->hov_app_sl == i || s->drag_target == 100 + i);
+                a->sl_x = mid_x + 20.0; a->sl_y = r1y - 12.0; a->sl_w = mid_w - 20.0; a->sl_h = 24.0;
+                wl_draw_slider(card, cr, a->sl_x, a->sl_y, a->sl_w, a->sl_h,
+                               a->vol > 1.0 ? 1.0 : a->vol, a->muted, sl_hot);
+
+                a->rt_w = rt_col + 10.0; a->rt_h = 24.0;
+                a->rt_x = x + w - a->rt_w; a->rt_y = r1y - 12.0;
+
+                if (sl_hot) {
+                    char ap[16];
+                    if (a->muted) snprintf(ap, sizeof(ap), "muted");
+                    else snprintf(ap, sizeof(ap), "%d%%", (int)llround(a->vol * 100.0));
+                    wl_draw_text(card, cr, ap, x + w, r1y, 11.0, !a->muted,
+                                 a->muted ? t->muted : (a->vol > 1.005 ? t->accent : t->fg_bright),
+                                 WL_ALIGN_RIGHT);
+                } else {
+                    const char *sname = sink_name_for_idx(s, a->sink_idx);
+                    bool dd_open = (s->dd_kind == DD_APP_SINK && s->dd_target == i);
+                    bool rt_hot = (s->hov_app_rt == i || dd_open);
+                    if (rt_hot) {
+                        wl_draw_row_bg(card, cr, a->rt_x, a->rt_y, a->rt_w, a->rt_h, true);
+                    }
+                    double max_sw = rt_col - 14.0;
+                    /* Right-aligned ellipsized sink name + quiet chevron (never bold, never fights app name) */
+                    char rbuf[96];
+                    snprintf(rbuf, sizeof(rbuf), "%.95s", sname);
+                    wl_select_font(card, cr, 10.5, false);
+                    cairo_text_extents_t re;
+                    cairo_text_extents(cr, rbuf, &re);
+                    if (re.x_advance > max_sw) {
+                        size_t len = strlen(rbuf);
+                        while (len > 2) {
+                            len--;
+                            while (len > 0 && (((unsigned char)rbuf[len] & 0xc0) == 0x80)) len--;
+                            char tmp[104];
+                            snprintf(tmp, sizeof(tmp), "%.*s…", (int)len, rbuf);
+                            cairo_text_extents(cr, tmp, &re);
+                            if (re.x_advance <= max_sw) { snprintf(rbuf, sizeof(rbuf), "%.95s", tmp); break; }
+                        }
+                    }
+                    WlColor rcol = rt_hot ? t->fg_bright : (a->pinned ? t->fg : t->muted);
+                    wl_draw_text(card, cr, rbuf, x + w - 14.0, r1y, 10.5, false, rcol, WL_ALIGN_RIGHT);
+                    wl_draw_icon(card, cr, dd_open ? "󰅃" : "󰅀", x + w - 5.0, r1y, 10.0, false,
+                                 rt_hot ? t->fg : t->muted);
                 }
-                wl_draw_text_ellipsis(card, cr, sname, a->rt_x + 7.0, r1y, a->rt_w - 24.0, 11.0, a->pinned,
-                                      (rt_hot || a->pinned) ? t->fg_bright : t->fg);
-                wl_draw_icon(card, cr, dd_open ? "󰅃" : "󰅀", a->rt_x + a->rt_w - 10.0, r1y, 10.5, false,
-                             rt_hot ? t->fg : t->muted);
-
-                double vol_y = y + 40.0;
 
                 if (has_mp) {
-                    MediaPlayer *mp = &s->players[a->mp_idx];
-                    double mcy = y + 40.0;
-                    a->m_row_y = mcy - 13.0;
-                    bool playing = (strcmp(mp->status, "Playing") == 0);
-                    a->m_next_x = x + w - BTN_SZ;
-                    a->m_play_x = a->m_next_x - BTN_SZ - 1.0;
-                    a->m_prev_x = a->m_play_x - BTN_SZ - 1.0;
-                    double my0 = mcy - BTN_SZ * 0.5;
-                    bool r_hov = (s->hov_media_idx == a->mp_idx);
-
-                    wl_draw_icon_btn(card, cr, "󰒮", a->m_prev_x, my0, BTN_SZ, 13.0, r_hov && s->hov_media_btn == 1, false);
-                    wl_draw_icon_btn(card, cr, playing ? "󰏤" : "󰐊", a->m_play_x, my0, BTN_SZ, 13.5, r_hov && s->hov_media_btn == 2, playing);
-                    wl_draw_icon_btn(card, cr, "󰒭", a->m_next_x, my0, BTN_SZ, 13.0, r_hov && s->hov_media_btn == 3, false);
-
-                    if (playing) wl_draw_dot(cr, x + 7.0, mcy, 2.5, t->accent);
-                    char mtxt[216];
-                    if (mp->artist[0]) snprintf(mtxt, sizeof(mtxt), "%s — %s", mp->title, mp->artist);
-                    else snprintf(mtxt, sizeof(mtxt), "%s", mp->title);
-                    double tx = playing ? (x + 17.0) : (x + 2.0);
-                    wl_draw_text_ellipsis(card, cr, mtxt, tx, mcy, a->m_prev_x - tx - 8.0,
-                                          11.0, false, playing ? t->fg : t->muted);
-                    vol_y = y + 70.0;
+                    y = draw_now_playing_atom(card, cr, &s->players[a->mp_idx], a->mp_idx, s, x, r1y + 32.0, w, now_ms);
                 } else {
-                    a->m_row_y = -1e6;
+                    y = r1y + 24.0;
                 }
-
-                /* App volume row */
-                a->mu_x = x; a->mu_y = vol_y - 12.0; a->mu_w = 24.0; a->mu_h = 24.0;
-                wl_draw_row_bg(card, cr, a->mu_x, a->mu_y, a->mu_w, a->mu_h, s->hov_app_mu == i);
-                wl_draw_icon(card, cr, a->muted ? "󰖁" : "󰕾", a->mu_x + 12.0, vol_y, 12.5, false, a->muted ? t->muted : t->fg);
-
-                a->sl_x = x + 30.0; a->sl_y = vol_y - 12.0; a->sl_w = w - 70.0; a->sl_h = 24.0;
-                wl_draw_slider(card, cr, a->sl_x, a->sl_y, a->sl_w, a->sl_h,
-                               a->vol > 1.0 ? 1.0 : a->vol, a->muted,
-                               s->hov_app_sl == i || s->drag_target == 100 + i);
-
-                char ap[12];
-                if (a->muted) snprintf(ap, sizeof(ap), "mute");
-                else snprintf(ap, sizeof(ap), "%d%%", (int)llround(a->vol * 100.0));
-                wl_draw_text(card, cr, ap, x + w - 2.0, vol_y, 11.0, false, a->muted ? t->muted : t->fg, WL_ALIGN_RIGHT);
-
-                y += has_mp ? APP_MED_H : APP_H;
             }
         }
 
         if (s->nrecs > 0) {
-            y += 10.0;
             draw_full_hairline(card, cr, y);
-            y += 13.0;
-            wl_draw_text(card, cr, "Recording", x + 2.0, y + 8.0, 12.0, true, t->accent, WL_ALIGN_LEFT);
-            y += 20.0;
+            y += 19.0;
+            wl_draw_text(card, cr, "Recording", x, y + 6.0, 12.0, true, t->accent, WL_ALIGN_LEFT);
+            y += 22.0;
             for (int i = 0; i < s->nrecs; i++) {
                 RecStream *r = &s->recs[i];
                 double cy = y + REC_H * 0.5;
@@ -1398,6 +1714,7 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
                              (s->hov_rec_mu == i) ? t->accent : (r->muted ? t->warn : t->fg));
                 y += REC_H;
             }
+            y += 14.0;
         }
     }
 
@@ -1408,17 +1725,57 @@ static void cb_draw(WlCard *card, cairo_t *cr, void *ud) {
     draw_dropdown(card, cr, s);
 }
 
+static void media_seek_to(AudioState *s, MediaPlayer *mp, int64_t target_ms, bool send_dbus) {
+    if (target_ms < 0) target_ms = 0;
+    if (mp->dur_ms > 0 && target_ms > mp->dur_ms) target_ms = mp->dur_ms;
+    double now = wl_now_ms();
+    int64_t cur_ms = media_current_pos_ms(mp, now, true);
+    mp->pos_ms = target_ms;
+    mp->pos_ref_ms = now;
+    if (!send_dbus || !s->bus || !mp->can_seek) return;
+
+    if (mp->track_id[0]) {
+        (void)sd_bus_call_method_async(s->bus, NULL, mp->bus_name,
+                                       "/org/mpris/MediaPlayer2",
+                                       "org.mpris.MediaPlayer2.Player",
+                                       "SetPosition", NULL, NULL, "ox",
+                                       mp->track_id, (int64_t)(target_ms * 1000LL));
+    } else {
+        int64_t delta_us = (target_ms - cur_ms) * 1000LL;
+        (void)sd_bus_call_method_async(s->bus, NULL, mp->bus_name,
+                                       "/org/mpris/MediaPlayer2",
+                                       "org.mpris.MediaPlayer2.Player",
+                                       "Seek", NULL, NULL, "x", delta_us);
+    }
+    sd_bus_flush(s->bus);
+}
+
 static void apply_drag(WlCard *card, AudioState *s, double cx, bool force) {
     double now = wl_now_ms();
+    if (s->drag_target >= 200 && s->drag_target < 200 + s->nplayers) {
+        MediaPlayer *mp = &s->players[s->drag_target - 200];
+        if (mp->dur_ms > 0 && mp->seek_w > 1.0) {
+            double f = (cx - mp->seek_x) / mp->seek_w;
+            if (f < 0.0) f = 0.0;
+            if (f > 1.0) f = 1.0;
+            int64_t target_ms = (int64_t)llround(f * (double)mp->dur_ms);
+            /* Preview visually during press/drag; commit ONE clean SetPosition on release (zero audio stutter!) */
+            media_seek_to(s, mp, target_ms, force);
+            if (force) s->last_cmd_ms = now;
+        }
+        return;
+    }
     s->last_user_vol_ms = now;
     bool send = force || (now - s->last_cmd_ms >= 55.0);
     if (s->drag_target == 1) {
         double f = wl_slider_frac_from_x(cx, s->sink_sl_x, s->sink_sl_w);
-        s->sink_vol = f; s->sink_muted = false;
-        sync_default_sink_vol_cache(s, f, false);
-        if (send) {
+        bool unmute = s->sink_muted && f > 0.005;
+        s->sink_vol = f;
+        if (unmute) s->sink_muted = false;
+        sync_default_sink_vol_cache(s, f, s->sink_muted);
+        if (send || unmute) {
             s->sink_vol_dirty = false;
-            set_wpctl_vol("@DEFAULT_AUDIO_SINK@", f);
+            set_wpctl_vol("@DEFAULT_AUDIO_SINK@", f, unmute);
             s->last_cmd_ms = wl_now_ms();
             s->last_user_vol_ms = s->last_cmd_ms;
         } else {
@@ -1427,11 +1784,13 @@ static void apply_drag(WlCard *card, AudioState *s, double cx, bool force) {
         }
     } else if (s->drag_target == 2) {
         double f = wl_slider_frac_from_x(cx, s->src_sl_x, s->src_sl_w);
-        s->src_vol = f; s->src_muted = false;
-        sync_default_src_vol_cache(s, f, false);
-        if (send) {
+        bool unmute = s->src_muted && f > 0.005;
+        s->src_vol = f;
+        if (unmute) s->src_muted = false;
+        sync_default_src_vol_cache(s, f, s->src_muted);
+        if (send || unmute) {
             s->src_vol_dirty = false;
-            set_wpctl_vol("@DEFAULT_AUDIO_SOURCE@", f);
+            set_wpctl_vol("@DEFAULT_AUDIO_SOURCE@", f, unmute);
             s->last_cmd_ms = wl_now_ms();
             s->last_user_vol_ms = s->last_cmd_ms;
         } else {
@@ -1442,10 +1801,12 @@ static void apply_drag(WlCard *card, AudioState *s, double cx, bool force) {
         int ai = s->drag_target - 100;
         AppStream *a = &s->apps[ai];
         double f = wl_slider_frac_from_x(cx, a->sl_x, a->sl_w);
-        a->vol = f; a->muted = false;
-        if (send) {
+        bool unmute = a->muted && f > 0.005;
+        a->vol = f;
+        if (unmute) a->muted = false;
+        if (send || unmute) {
             s->app_vol_dirty = -1;
-            set_app_vol(a, f);
+            set_app_vol(a, f, unmute);
             s->last_cmd_ms = wl_now_ms();
             s->last_user_vol_ms = s->last_cmd_ms;
         } else {
@@ -1483,6 +1844,7 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
     int o_sr = s->hov_src, o_srm = s->hov_src_mu_i;
     int o_asl = s->hov_app_sl, o_amu = s->hov_app_mu, o_art = s->hov_app_rt;
     int o_rmu = s->hov_rec_mu, o_cd = s->hov_card, o_mb = s->hov_media_btn, o_mi = s->hov_media_idx;
+    int o_ms = s->hov_seek_idx;
     bool o1 = s->hov_sink_sl, o2 = s->hov_sink_mu, o3 = s->hov_src_sl, o4 = s->hov_src_mu;
     bool o5 = s->hov_eq, o6 = s->hov_mode;
 
@@ -1491,6 +1853,7 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
     s->hov_src = -1; s->hov_src_mu_i = -1;
     s->hov_app_sl = -1; s->hov_app_mu = -1; s->hov_app_rt = -1;
     s->hov_rec_mu = -1; s->hov_card = -1; s->hov_media_btn = 0; s->hov_media_idx = -1;
+    s->hov_seek_idx = -1;
     s->hov_sink_sl = s->hov_sink_mu = s->hov_src_sl = s->hov_src_mu = false;
 
     s->hov_eq   = hit(cx, cy, s->eq_x, s->eq_y, BTN_SZ, BTN_SZ);
@@ -1501,12 +1864,13 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
     }
 
     if (cy >= s->body_y && cy <= s->body_y + s->body_h) {
-        double mu_x0 = card->card_w - PAD_X - 24.0;
+        double px = card_pad_x(s);
+        double mu_x0 = card->card_w - px - 24.0;
 
         if (!s->full || s->tab == 0) {
             s->hov_sink_sl = hit(cx, cy, s->sink_sl_x - 4, s->sink_sl_y, s->sink_sl_w + 8, s->sink_sl_h);
             s->hov_sink_mu = hit(cx, cy, s->sink_mu_x, s->sink_mu_y, s->sink_mu_w, s->sink_mu_h);
-            if (cx >= PAD_X && cx <= card->card_w - PAD_X) {
+            if (cx >= px && cx <= card->card_w - px) {
                 for (int i = 0; i < s->nsinks; i++) {
                     if (cy >= s->sink_row_y[i] && cy <= s->sink_row_y[i] + ROW_H) {
                         s->hov_sink = i;
@@ -1517,21 +1881,30 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
             }
         }
 
-        if (!s->full) {
+        if (!s->full || s->tab == 1) {
             for (int i = 0; i < s->nplayers; i++) {
                 MediaPlayer *mp = &s->players[i];
-                if (cy >= mp->row_y && cy <= mp->row_y + MEDIA_H) {
-                    double my0 = mp->row_y + (MEDIA_H - BTN_SZ) * 0.5;
-                    if (hit(cx, cy, mp->prev_x, my0, BTN_SZ, BTN_SZ)) { s->hov_media_idx = i; s->hov_media_btn = 1; }
-                    else if (hit(cx, cy, mp->play_x, my0, BTN_SZ, BTN_SZ)) { s->hov_media_idx = i; s->hov_media_btn = 2; }
-                    else if (hit(cx, cy, mp->next_x, my0, BTN_SZ, BTN_SZ)) { s->hov_media_idx = i; s->hov_media_btn = 3; }
-                    break;
+                if (mp->row_y > -1e5 && cy >= mp->row_y && cy <= mp->row_y + 26.0) {
+                    double my0 = mp->row_y + 1.0;
+                    if ((mp->can_prev || mp->can_seek) && hit(cx, cy, mp->prev_x, my0, BTN_SZ, BTN_SZ)) {
+                        s->hov_media_idx = i; s->hov_media_btn = 1;
+                    } else if (hit(cx, cy, mp->play_x, my0, BTN_SZ, BTN_SZ)) {
+                        s->hov_media_idx = i; s->hov_media_btn = 2;
+                    } else if (mp->can_next && hit(cx, cy, mp->next_x, my0, BTN_SZ, BTN_SZ)) {
+                        s->hov_media_idx = i; s->hov_media_btn = 3;
+                    }
+                }
+                if (mp->dur_ms > 0 && mp->can_seek && mp->seek_w > 1.0 &&
+                    hit(cx, cy, mp->seek_x - 4.0, mp->seek_y, mp->seek_w + 8.0, mp->seek_h)) {
+                    s->hov_seek_idx = i;
                 }
             }
-        } else if (s->tab == 0) {
+        }
+
+        if (s->full && s->tab == 0) {
             s->hov_src_sl = hit(cx, cy, s->src_sl_x - 4, s->src_sl_y, s->src_sl_w + 8, s->src_sl_h);
             s->hov_src_mu = hit(cx, cy, s->src_mu_x, s->src_mu_y, s->src_mu_w, s->src_mu_h);
-            if (cx >= PAD_X && cx <= card->card_w - PAD_X) {
+            if (cx >= px && cx <= card->card_w - px) {
                 for (int i = 0; i < s->nsources; i++) {
                     if (cy >= s->src_row_y[i] && cy <= s->src_row_y[i] + ROW_H) {
                         s->hov_src = i;
@@ -1543,21 +1916,15 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
                     if (cy >= s->cards[i].row_y && cy <= s->cards[i].row_y + PROF_H) { s->hov_card = i; break; }
                 }
             }
-        } else {
+        } else if (s->full && s->tab == 1) {
             for (int i = 0; i < s->napps; i++) {
                 AppStream *a = &s->apps[i];
                 if (hit(cx, cy, a->sl_x - 4, a->sl_y, a->sl_w + 8, a->sl_h)) s->hov_app_sl = i;
                 if (hit(cx, cy, a->mu_x, a->mu_y, a->mu_w, a->mu_h)) s->hov_app_mu = i;
                 if (hit(cx, cy, a->rt_x, a->rt_y, a->rt_w, a->rt_h)) s->hov_app_rt = i;
-                if (a->mp_idx >= 0 && cy >= a->m_row_y && cy <= a->m_row_y + 26.0) {
-                    double my0 = a->m_row_y + 1.0;
-                    if (hit(cx, cy, a->m_prev_x, my0, BTN_SZ, BTN_SZ)) { s->hov_media_idx = a->mp_idx; s->hov_media_btn = 1; }
-                    else if (hit(cx, cy, a->m_play_x, my0, BTN_SZ, BTN_SZ)) { s->hov_media_idx = a->mp_idx; s->hov_media_btn = 2; }
-                    else if (hit(cx, cy, a->m_next_x, my0, BTN_SZ, BTN_SZ)) { s->hov_media_idx = a->mp_idx; s->hov_media_btn = 3; }
-                }
             }
             for (int i = 0; i < s->nrecs; i++) {
-                if (cx >= PAD_X && cx <= card->card_w - PAD_X &&
+                if (cx >= px && cx <= card->card_w - px &&
                     cy >= s->recs[i].mu_y - 3 && cy <= s->recs[i].mu_y + REC_H) s->hov_rec_mu = i;
             }
         }
@@ -1569,6 +1936,7 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
         o_sr != s->hov_src || o_srm != s->hov_src_mu_i ||
         o_asl != s->hov_app_sl || o_amu != s->hov_app_mu || o_art != s->hov_app_rt ||
         o_rmu != s->hov_rec_mu || o_cd != s->hov_card || o_mb != s->hov_media_btn || o_mi != s->hov_media_idx ||
+        o_ms != s->hov_seek_idx ||
         o1 != s->hov_sink_sl || o2 != s->hov_sink_mu || o3 != s->hov_src_sl || o4 != s->hov_src_mu ||
         o5 != s->hov_eq || o6 != s->hov_mode) {
         wl_card_redraw(card);
@@ -1576,6 +1944,7 @@ static bool cb_motion(WlCard *card, double cx, double cy, void *ud) {
 
     return s->hov_tab >= 0 || s->hov_sink >= 0 || s->hov_src >= 0 || s->hov_app_sl >= 0 || s->hov_app_mu >= 0 ||
            s->hov_app_rt >= 0 || s->hov_rec_mu >= 0 || s->hov_card >= 0 || s->hov_media_btn > 0 ||
+           s->hov_seek_idx >= 0 ||
            s->hov_sink_sl || s->hov_sink_mu || s->hov_src_sl || s->hov_src_mu || s->hov_eq || s->hov_mode;
 }
 
@@ -1672,17 +2041,13 @@ static void set_source_default(WlCard *card, AudioState *s, int idx) {
     wl_card_redraw(card);
 }
 
-static void media_skip_or_seek(const char *instance, bool forward, bool force_seek) {
-    if (force_seek) {
-        char *av[] = { "playerctl", "-p", (char *)instance, "position", forward ? "10+" : "10-", NULL };
-        run_bg(av);
-        return;
-    }
-    const char *script = forward
-        ? "if busctl --user get-property \"org.mpris.MediaPlayer2.$1\" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player CanGoNext 2>/dev/null | grep -q true; then playerctl -p \"$1\" next; else playerctl -p \"$1\" position 10+; fi"
-        : "if busctl --user get-property \"org.mpris.MediaPlayer2.$1\" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player CanGoPrevious 2>/dev/null | grep -q true; then playerctl -p \"$1\" previous; else playerctl -p \"$1\" position 10-; fi";
-    char *av[] = { "sh", "-c", (char *)script, "sh", (char *)instance, NULL };
-    run_bg(av);
+static void media_send_method(AudioState *s, const MediaPlayer *mp, const char *method) {
+    if (!s->bus || !mp->bus_name[0]) return;
+    (void)sd_bus_call_method_async(s->bus, NULL, mp->bus_name,
+                                   "/org/mpris/MediaPlayer2",
+                                   "org.mpris.MediaPlayer2.Player",
+                                   method, NULL, NULL, "");
+    sd_bus_flush(s->bus);
 }
 
 static void select_dropdown_item(WlCard *card, AudioState *s, int idx) {
@@ -1770,20 +2135,33 @@ static void cb_click(WlCard *card, double cx, double cy, uint32_t btn, void *ud)
         return;
     }
 
-    /* Media controls: left-click smart skip (auto ±10s fallback); right-click explicit ±10s seek */
-    if (s->hov_media_btn > 0 && s->hov_media_idx >= 0 && s->hov_media_idx < s->nplayers) {
+    /* Honest Media controls: strict Previous (or 0:00 if standalone seekable), Play/Pause, Next (only if CanGoNext) */
+    if (btn == BTN_LEFT && s->hov_seek_idx >= 0 && s->hov_seek_idx < s->nplayers) {
+        s->drag_target = 200 + s->hov_seek_idx;
+        apply_drag(card, s, cx, false); /* visual snap on press; single commit on cb_release */
+        wl_card_redraw(card);
+        return;
+    }
+    if (btn == BTN_LEFT && s->hov_media_btn > 0 && s->hov_media_idx >= 0 && s->hov_media_idx < s->nplayers) {
         MediaPlayer *mp = &s->players[s->hov_media_idx];
+        double now = wl_now_ms();
         if (s->hov_media_btn == 1) {
-            media_skip_or_seek(mp->instance, false, btn == BTN_RIGHT);
-            s->media_refresh_at_ms = wl_now_ms() + 350.0;
-        } else if (s->hov_media_btn == 2 && btn == BTN_LEFT) {
-            char *av[] = { "playerctl", "-p", mp->instance, "play-pause", NULL };
-            run_bg(av);
+            if (mp->can_prev) {
+                media_send_method(s, mp, "Previous");
+                s->media_refresh_at_ms = now + 300.0;
+            } else if (mp->can_seek) {
+                media_seek_to(s, mp, 0, true);
+                s->media_refresh_at_ms = now + 250.0;
+            }
+        } else if (s->hov_media_btn == 2) {
+            mp->pos_ms = media_current_pos_ms(mp, now, false);
+            mp->pos_ref_ms = now;
+            media_send_method(s, mp, "PlayPause");
             snprintf(mp->status, sizeof(mp->status), "%s", strcmp(mp->status, "Playing") == 0 ? "Paused" : "Playing");
-            s->media_refresh_at_ms = wl_now_ms() + 450.0;
-        } else if (s->hov_media_btn == 3) {
-            media_skip_or_seek(mp->instance, true, btn == BTN_RIGHT);
-            s->media_refresh_at_ms = wl_now_ms() + 350.0;
+            s->media_refresh_at_ms = now + 350.0;
+        } else if (s->hov_media_btn == 3 && mp->can_next) {
+            media_send_method(s, mp, "Next");
+            s->media_refresh_at_ms = now + 300.0;
         }
         wl_card_redraw(card);
         return;
@@ -1904,9 +2282,11 @@ static void cb_release(WlCard *card, double cx, double cy, uint32_t btn, void *u
     (void)cy; (void)btn;
     AudioState *s = (AudioState *)ud;
     if (s->drag_target != 0) {
+        bool was_seek = (s->drag_target >= 200);
         apply_drag(card, s, cx, true);
         s->drag_target = 0;
-        card->tick_ms = 650;
+        if (was_seek) s->media_refresh_at_ms = wl_now_ms() + 250.0;
+        card->tick_ms = 500;
         wl_card_redraw(card);
     }
 }
@@ -1918,30 +2298,34 @@ static void cb_scroll(WlCard *card, double cx, double cy, double dy, void *ud) {
     double delta = (dy < 0) ? 0.05 : -0.05;
     double now = wl_now_ms();
     if ((!s->full || s->tab == 0) && s->hov_sink_sl) {
+        bool unmute = s->sink_muted;
         s->sink_vol = fmax(0.0, fmin(1.5, s->sink_vol + delta)); s->sink_muted = false;
         sync_default_sink_vol_cache(s, s->sink_vol, false);
         s->last_user_vol_ms = now;
-        if (now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+        if (unmute || now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol, unmute); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
         else { s->sink_vol_dirty = true; card->tick_ms = 55; }
     } else if (s->full && s->tab == 0 && s->hov_src_sl) {
+        bool unmute = s->src_muted;
         s->src_vol = fmax(0.0, fmin(1.5, s->src_vol + delta)); s->src_muted = false;
         sync_default_src_vol_cache(s, s->src_vol, false);
         s->last_user_vol_ms = now;
-        if (now - s->last_cmd_ms >= 55.0) { s->src_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SOURCE@", s->src_vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+        if (unmute || now - s->last_cmd_ms >= 55.0) { s->src_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SOURCE@", s->src_vol, unmute); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
         else { s->src_vol_dirty = true; card->tick_ms = 55; }
     } else if (s->full && s->tab == 1 && s->hov_app_sl >= 0 && s->hov_app_sl < s->napps) {
         AppStream *a = &s->apps[s->hov_app_sl];
+        bool unmute = a->muted;
         a->vol = fmax(0.0, fmin(1.5, a->vol + delta)); a->muted = false;
         s->last_user_vol_ms = now;
-        if (now - s->last_cmd_ms >= 55.0) { s->app_vol_dirty = -1; set_app_vol(a, a->vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+        if (unmute || now - s->last_cmd_ms >= 55.0) { s->app_vol_dirty = -1; set_app_vol(a, a->vol, unmute); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
         else { s->app_vol_dirty = s->hov_app_sl; card->tick_ms = 55; }
     } else if (s->max_scroll > 0.5) {
         s->scroll_y = fmax(0.0, fmin(s->max_scroll, s->scroll_y + dy * 2.5));
     } else {
+        bool unmute = s->sink_muted;
         s->sink_vol = fmax(0.0, fmin(1.5, s->sink_vol + delta)); s->sink_muted = false;
         sync_default_sink_vol_cache(s, s->sink_vol, false);
         s->last_user_vol_ms = now;
-        if (now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+        if (unmute || now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol, unmute); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
         else { s->sink_vol_dirty = true; card->tick_ms = 55; }
     }
     wl_card_redraw(card);
@@ -1984,19 +2368,21 @@ static void cb_key(WlCard *card, xkb_keysym_t sym, const char *utf8, bool ctrl, 
             return;
         case XKB_KEY_Left: case XKB_KEY_minus: {
             double now = wl_now_ms();
+            bool unmute = s->sink_muted;
             s->sink_vol = fmax(0.0, s->sink_vol - 0.05); s->sink_muted = false;
             sync_default_sink_vol_cache(s, s->sink_vol, false);
             s->last_user_vol_ms = now;
-            if (now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+            if (unmute || now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol, unmute); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
             else { s->sink_vol_dirty = true; card->tick_ms = 55; }
             wl_card_redraw(card); return;
         }
         case XKB_KEY_Right: case XKB_KEY_plus: case XKB_KEY_equal: {
             double now = wl_now_ms();
+            bool unmute = s->sink_muted;
             s->sink_vol = fmin(1.5, s->sink_vol + 0.05); s->sink_muted = false;
             sync_default_sink_vol_cache(s, s->sink_vol, false);
             s->last_user_vol_ms = now;
-            if (now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
+            if (unmute || now - s->last_cmd_ms >= 55.0) { s->sink_vol_dirty = false; set_wpctl_vol("@DEFAULT_AUDIO_SINK@", s->sink_vol, unmute); s->last_cmd_ms = wl_now_ms(); s->last_user_vol_ms = s->last_cmd_ms; }
             else { s->sink_vol_dirty = true; card->tick_ms = 55; }
             wl_card_redraw(card); return;
         }
@@ -2024,7 +2410,7 @@ int main(int argc, char **argv) {
     s.hov_sink = -1; s.hov_sink_mu_i = -1;
     s.hov_src = -1; s.hov_src_mu_i = -1;
     s.hov_app_sl = -1; s.hov_app_mu = -1; s.hov_app_rt = -1;
-    s.hov_rec_mu = -1; s.hov_card = -1; s.hov_media_idx = -1;
+    s.hov_rec_mu = -1; s.hov_card = -1; s.hov_media_idx = -1; s.hov_seek_idx = -1;
 
     WlCard card;
     memset(&card, 0, sizeof(card));
@@ -2047,5 +2433,7 @@ int main(int argc, char **argv) {
         .on_key         = cb_key,
         .on_tick        = cb_tick,
     };
-    return wl_card_run(&card);
+    int rc = wl_card_run(&card);
+    if (s.bus) sd_bus_flush_close_unref(s.bus);
+    return rc;
 }

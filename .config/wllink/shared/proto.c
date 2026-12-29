@@ -121,21 +121,28 @@ int video_reasm_push(VideoReassembler *vr, const uint8_t *pkt, size_t pkt_len,
 
     /* Fast path: unfragmented single-packet frame (always used on USB TCP!) */
     if (ftotal == 1 && fidx == 0) {
+        if (!vr->active && vr->has_last_fid && (int32_t)(fid - vr->last_completed_fid) <= 0) {
+            return 0; /* stale duplicate/out-of-order frame */
+        }
         int lost_prev = (vr->active && vr->frag_received < vr->frag_total) ? 1 : 0;
+        if (vr->has_last_fid && fid != vr->last_completed_fid + 1U) lost_prev = 1;
         vr->active = false;
+        vr->has_last_fid = true;
+        vr->last_completed_fid = fid;
         if (out_data) *out_data = data;
         if (out_len) *out_len = dlen;
         if (out_pts_us) *out_pts_us = pts;
         if (out_flags) *out_flags = flags;
-        (void)lost_prev;
-        return 1;
+        return lost_prev ? 2 : 1;
     }
 
     int ret_drop = 0;
     if (!vr->active || fid != vr->frame_id) {
         /* Ignore stale older frame IDs (with wrap-around comparison) */
         if (vr->active && (int32_t)(fid - vr->frame_id) < 0) return 0;
+        if (!vr->active && vr->has_last_fid && (int32_t)(fid - vr->last_completed_fid) <= 0) return 0;
         if (vr->active && vr->frag_received < vr->frag_total) ret_drop = -1;
+        if (vr->has_last_fid && fid != vr->last_completed_fid + 1U) ret_drop = -1;
         size_t est_stride = (dlen > WLLINK_VIDEO_FRAG_MAX) ? dlen : WLLINK_VIDEO_FRAG_MAX;
         if (!video_reasm_ensure(vr, (size_t)ftotal * est_stride, ftotal)) return -1;
         memset(vr->frag_seen, 0, ftotal);
@@ -172,6 +179,8 @@ int video_reasm_push(VideoReassembler *vr, const uint8_t *pkt, size_t pkt_len,
         wpos += fl;
     }
     vr->active = false;
+    vr->has_last_fid = true;
+    vr->last_completed_fid = vr->frame_id;
     if (out_data) *out_data = vr->buf;
     if (out_len) *out_len = wpos;
     if (out_pts_us) *out_pts_us = vr->pts_us;

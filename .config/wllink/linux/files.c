@@ -11,7 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define MAX_TX_QUEUE  32
+#define MAX_TX_QUEUE  128
 #define FILE_CHUNK_SZ 32768U
 
 typedef struct {

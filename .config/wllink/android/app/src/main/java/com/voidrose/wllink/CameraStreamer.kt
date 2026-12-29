@@ -31,6 +31,37 @@ class CameraStreamer(
     private val context: Context,
     private val onFrame: (buf: ByteBuffer, offset: Int, len: Int, ptsUs: Int, isKey: Boolean, rotIdx: Int) -> Unit
 ) {
+    companion object {
+        fun initialRotationIdx(context: Context, lens: Int): Int {
+            return try {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                val target = if (lens == 1) CameraCharacteristics.LENS_FACING_FRONT
+                             else CameraCharacteristics.LENS_FACING_BACK
+                val id = cm.cameraIdList.firstOrNull {
+                    cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == target
+                } ?: cm.cameraIdList.firstOrNull() ?: return if (lens == 1) 3 else 1
+                val chars = cm.getCameraCharacteristics(id)
+                val front = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+                val sensor = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: if (front) 270 else 90
+                ((sensor % 360) / 90) and 3
+            } catch (_: Exception) {
+                if (lens == 1) 3 else 1
+            }
+        }
+
+        fun setStandbyTorch(context: Context, enable: Boolean) {
+            try {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                val id = cm.cameraIdList.firstOrNull { cid ->
+                    val c = cm.getCameraCharacteristics(cid)
+                    c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK &&
+                        c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                } ?: return
+                cm.setTorchMode(id, enable)
+            } catch (_: Exception) {}
+        }
+    }
+
     private val active = AtomicBoolean(false)
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
@@ -113,7 +144,7 @@ class CameraStreamer(
             setInteger(MediaFormat.KEY_BIT_RATE, cfg.bitrateKbps * 1000)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
             setInteger(MediaFormat.KEY_FRAME_RATE, cfg.fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -161,6 +192,42 @@ class CameraStreamer(
         return true
     }
 
+    private fun buildCaptureRequest(camera: CameraDevice, surf: Surface, cfg: CamConfig): CaptureRequest {
+        return camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            addTarget(surf)
+            /* Explicit CONTROL_MODE_AUTO + CONTROL_AE_MODE_ON required by Camera2 HALs (incl. HyperOS)
+             * for FLASH_MODE_TORCH to ignite reliably! */
+            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(cfg.fps, cfg.fps))
+            set(
+                CaptureRequest.FLASH_MODE,
+                if (cfg.torch && cfg.lens == 0) CaptureRequest.FLASH_MODE_TORCH
+                else CaptureRequest.FLASH_MODE_OFF
+            )
+        }.build()
+    }
+
+    /* Instant (<15 ms) live torch toggle without closing Camera2 or MediaCodec! */
+    @Synchronized
+    fun setTorch(enable: Boolean): Boolean {
+        val want = enable && currentCfg.lens == 0
+        currentCfg = currentCfg.copy(torch = want)
+        val cam = cameraDevice
+        val sess = captureSession
+        val surf = inputSurface
+        val h = handler
+        if (!active.get() || cam == null || sess == null || surf == null) return false
+        return try {
+            sess.setRepeatingRequest(buildCaptureRequest(cam, surf, currentCfg), null, h)
+            true
+        } catch (e: Exception) {
+            Log.e("wllink-cam", "setTorch failed", e)
+            false
+        }
+    }
+
     private fun startPreviewToCodec(camera: CameraDevice, surf: Surface, cfg: CamConfig, h: Handler) {
         try {
             @Suppress("DEPRECATION")
@@ -169,15 +236,7 @@ class CameraStreamer(
                     if (!active.get()) { session.close(); return }
                     captureSession = session
                     try {
-                        val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                            addTarget(surf)
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(cfg.fps, cfg.fps))
-                            if (cfg.torch && cfg.lens == 0) {
-                                set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
-                            }
-                        }
-                        session.setRepeatingRequest(req.build(), null, h)
+                        session.setRepeatingRequest(buildCaptureRequest(camera, surf, currentCfg), null, h)
                     } catch (e: Exception) {
                         Log.e("wllink-cam", "setRepeatingRequest failed", e)
                     }

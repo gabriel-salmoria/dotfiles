@@ -642,20 +642,17 @@ static pid_t find_proc_by_comm(const char *target) {
     return found;
 }
 
-static bool query_mako_dnd(SysMon *s) {
+static bool query_notify_dnd(SysMon *s) {
     if (!s->sess_bus) return false;
     sd_bus_error err = SD_BUS_ERROR_NULL;
     sd_bus_message *rep = NULL;
-    int r = sd_bus_call_method(s->sess_bus, "org.freedesktop.Notifications",
-                               "/fr/emersion/Mako", "fr.emersion.Mako",
-                               "ListModes", &err, &rep, "");
+    int r = sd_bus_call_method(s->sess_bus, "org.voidrose.Notify",
+                               "/org/voidrose/Notify", "org.voidrose.Notify",
+                               "GetDnd", &err, &rep, "");
     bool dnd = false;
-    if (r >= 0 && rep && sd_bus_message_enter_container(rep, 'a', "s") >= 0) {
-        const char *m = NULL;
-        while (sd_bus_message_read(rep, "s", &m) > 0) {
-            if (m && strcmp(m, "do-not-disturb") == 0) { dnd = true; break; }
-        }
-        sd_bus_message_exit_container(rep);
+    if (r >= 0 && rep) {
+        int on = 0;
+        if (sd_bus_message_read(rep, "b", &on) >= 0) dnd = (on != 0);
     }
     sd_bus_message_unref(rep);
     sd_bus_error_free(&err);
@@ -665,7 +662,7 @@ static bool query_mako_dnd(SysMon *s) {
 bool sys_refresh_status(SysMon *s) {
     if (!s) return false;
     bool rec = (find_proc_by_comm("wf-recorder") > 0);
-    bool dnd = query_mako_dnd(s);
+    bool dnd = query_notify_dnd(s);
     bool ch = (rec != s->recording || dnd != s->dnd);
     s->recording = rec;
     s->dnd = dnd;
@@ -681,38 +678,11 @@ bool sys_click_status(SysMon *s) {
         return sys_refresh_status(s);
     }
     if (s->dnd && s->sess_bus) {
-        /* Keep all active modes except do-not-disturb */
         sd_bus_error err = SD_BUS_ERROR_NULL;
-        sd_bus_message *rep = NULL;
-        char modes[16][64];
-        int nm = 0;
-        if (sd_bus_call_method(s->sess_bus, "org.freedesktop.Notifications",
-                               "/fr/emersion/Mako", "fr.emersion.Mako",
-                               "ListModes", &err, &rep, "") >= 0 && rep) {
-            if (sd_bus_message_enter_container(rep, 'a', "s") >= 0) {
-                const char *m = NULL;
-                while (nm < 16 && sd_bus_message_read(rep, "s", &m) > 0) {
-                    if (m && strcmp(m, "do-not-disturb") != 0)
-                        snprintf(modes[nm++], sizeof(modes[0]), "%s", m);
-                }
-                sd_bus_message_exit_container(rep);
-            }
-            sd_bus_message_unref(rep);
-        }
+        sd_bus_call_method(s->sess_bus, "org.voidrose.Notify",
+                           "/org/voidrose/Notify", "org.voidrose.Notify",
+                           "SetDnd", &err, NULL, "b", 0);
         sd_bus_error_free(&err);
-
-        sd_bus_message *call = NULL;
-        if (sd_bus_message_new_method_call(s->sess_bus, &call,
-                                           "org.freedesktop.Notifications",
-                                           "/fr/emersion/Mako", "fr.emersion.Mako",
-                                           "SetModes") >= 0) {
-            sd_bus_message_open_container(call, 'a', "s");
-            for (int i = 0; i < nm; i++) sd_bus_message_append(call, "s", modes[i]);
-            sd_bus_message_close_container(call);
-            sd_bus_call(s->sess_bus, call, 0, &err, NULL);
-            sd_bus_message_unref(call);
-            sd_bus_error_free(&err);
-        }
         return sys_refresh_status(s);
     }
     return false;
@@ -734,9 +704,18 @@ static int on_bt_signal(sd_bus_message *m, void *ud, sd_bus_error *err) {
     return 0;
 }
 
-static int on_mako_signal(sd_bus_message *m, void *ud, sd_bus_error *err) {
-    (void)m; (void)err;
+static int on_notify_signal(sd_bus_message *m, void *ud, sd_bus_error *err) {
+    (void)err;
     SysMon *s = ud;
+    int on = 0;
+    if (m && sd_bus_message_read(m, "b", &on) >= 0) {
+        bool dnd = (on != 0);
+        if (dnd != s->dnd) {
+            s->dnd = dnd;
+            s->dirty_from_cb = true;
+        }
+        return 0;
+    }
     if (sys_refresh_status(s)) s->dirty_from_cb = true;
     return 0;
 }
@@ -795,14 +774,14 @@ SysMon *sys_create(sd_bus *sess_bus) {
                          "type='signal',sender='org.bluez'", on_bt_signal, s);
     }
 
-    /* Session sd-bus match for Mako DND mode changes */
+    /* Session sd-bus match for wlnotify DND changes */
     if (s->sess_bus) {
         sd_bus_add_match(s->sess_bus, &s->mako_slot,
-                         "type='signal',sender='org.freedesktop.Notifications',"
-                         "path='/fr/emersion/Mako',"
-                         "interface='org.freedesktop.DBus.Properties',"
-                         "member='PropertiesChanged'",
-                         on_mako_signal, s);
+                         "type='signal',sender='org.voidrose.Notify',"
+                         "path='/org/voidrose/Notify',"
+                         "interface='org.voidrose.Notify',"
+                         "member='DndChanged'",
+                         on_notify_signal, s);
     }
 
     /* Initial state snapshot */

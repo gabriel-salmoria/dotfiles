@@ -10,8 +10,8 @@ if pgrep -x wf-recorder >/dev/null 2>&1; then
     cls="recording"
 fi
 
-# 2. Do Not Disturb (mako)
-if makoctl mode 2>/dev/null | grep -qx 'do-not-disturb'; then
+# 2. Do Not Disturb (wlnotify)
+if [ "$(/home/gabs/.local/bin/wlnotifyctl dnd status 2>/dev/null)" = "on" ]; then
     parts="${parts:+$parts  }󰂛"
     tips="${tips:+${tips}\\n}Do Not Disturb (click to disable)"
     [ -z "$cls" ] && cls="dnd"

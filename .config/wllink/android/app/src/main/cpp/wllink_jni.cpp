@@ -7,7 +7,9 @@
 #include <netinet/tcp.h>
 #include <oboe/Oboe.h>
 #include <opus/opus.h>
+#include <poll.h>
 #include <sodium.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -77,6 +79,7 @@ struct SessionCtx {
 
     int tcp_fd = -1;
     int udp_fd = -1;
+    int stop_evfd = -1;
     std::atomic<bool> is_usb{false};
     std::atomic<bool> has_udp{false};
     struct sockaddr_in peer_udp{};
@@ -169,6 +172,7 @@ struct SessionCtx {
             std::lock_guard<std::mutex> lk2(udp_tx_mu);
             if (tcp_fd >= 0) { close(tcp_fd); tcp_fd = -1; }
             if (udp_fd >= 0) { close(udp_fd); udp_fd = -1; }
+            if (stop_evfd >= 0) { close(stop_evfd); stop_evfd = -1; }
             has_udp.store(false);
             noise_session_clear(&sess);
             noise_handshake_clear(&hs);
@@ -420,11 +424,14 @@ Java_com_voidrose_wllink_NativeBridge_nativeAttachTransport(JNIEnv *env, jobject
     std::lock_guard<std::mutex> lk2(ctx->udp_tx_mu);
     if (ctx->tcp_fd >= 0) close(ctx->tcp_fd);
     if (ctx->udp_fd >= 0) { close(ctx->udp_fd); ctx->udp_fd = -1; }
+    if (ctx->stop_evfd >= 0) { close(ctx->stop_evfd); ctx->stop_evfd = -1; }
+    ctx->stop_evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
     ctx->tcp_fd = dup(rawTcpFd);
     if (ctx->tcp_fd < 0) return -1;
-    int one = 1, keepidle = 10, keepintvl = 3, keepcnt = 3, uto = 15000;
+    int one = 1, keepidle = 10, keepintvl = 3, keepcnt = 3, uto = 15000, tos = 0xB8;
     setsockopt(ctx->tcp_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(ctx->tcp_fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
     setsockopt(ctx->tcp_fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
     setsockopt(ctx->tcp_fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
     setsockopt(ctx->tcp_fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
@@ -452,8 +459,8 @@ Java_com_voidrose_wllink_NativeBridge_nativeAttachTransport(JNIEnv *env, jobject
                 setsockopt(ufd, SOL_SOCKET, SO_RCVBUF, &bufSz, sizeof(bufSz));
                 int tos = 0xB8; /* DSCP EF -> Wi-Fi WMM Voice priority (AC_VO) */
                 setsockopt(ufd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
-                struct timeval rto{ .tv_sec = 0, .tv_usec = 250000 };
-                setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &rto, sizeof(rto));
+                int ufl = fcntl(ufd, F_GETFL, 0);
+                if (ufl >= 0) fcntl(ufd, F_SETFL, ufl | O_NONBLOCK);
 
                 memset(&ctx->peer_udp, 0, sizeof(ctx->peer_udp));
                 ctx->peer_udp.sin_family = AF_INET;
@@ -535,15 +542,31 @@ Java_com_voidrose_wllink_NativeBridge_nativeTcpDecrypt(JNIEnv *env, jobject, jlo
     return res;
 }
 
-/* Blocks up to 250ms on C++ UDP socket, decrypts, feeds CH_AUDIO_DOWN directly to Oboe!
- * Returns: 1 = audio packet processed, 0 = timeout, -1 = socket closed */
+/* Zero-wakeup blocking poll on {udp_fd, stop_evfd}: 0 wakeups/sec when idle, <10us clean shutdown!
+ * Returns: 1 = audio packet processed, 0 = ignored, -1 = stopped/closed */
 JNIEXPORT jint JNICALL
 Java_com_voidrose_wllink_NativeBridge_nativeUdpPumpOnce(JNIEnv *, jobject, jlong handle) {
     auto *ctx = fromHandle(handle);
-    if (!ctx || ctx->udp_fd < 0) return -1;
+    if (!ctx || ctx->udp_fd < 0 || ctx->stop_evfd < 0) return -1;
+
+    struct pollfd pf[2];
+    pf[0].fd = ctx->udp_fd;
+    pf[0].events = POLLIN;
+    pf[0].revents = 0;
+    pf[1].fd = ctx->stop_evfd;
+    pf[1].events = POLLIN;
+    pf[1].revents = 0;
+
+    int pr = poll(pf, 2, -1);
+    if (pr < 0) {
+        if (errno == EINTR) return 0;
+        return -1;
+    }
+    if (pf[1].revents & (POLLIN | POLLERR | POLLHUP)) return -1;
+    if (!(pf[0].revents & POLLIN)) return 0;
 
     uint8_t raw[WLLINK_MAX_UDP_DATAGRAM + 64];
-    ssize_t n = recv(ctx->udp_fd, raw, sizeof(raw), 0);
+    ssize_t n = recv(ctx->udp_fd, raw, sizeof(raw), MSG_DONTWAIT);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
         return -1;
@@ -565,6 +588,15 @@ Java_com_voidrose_wllink_NativeBridge_nativeUdpPumpOnce(JNIEnv *, jobject, jlong
         return 1;
     }
     return 0;
+}
+
+JNIEXPORT void JNICALL
+Java_com_voidrose_wllink_NativeBridge_nativeWakeUdp(JNIEnv *, jobject, jlong handle) {
+    auto *ctx = fromHandle(handle);
+    if (!ctx || ctx->stop_evfd < 0) return;
+    uint64_t one = 1;
+    ssize_t w = write(ctx->stop_evfd, &one, sizeof(one));
+    (void)w;
 }
 
 JNIEXPORT jboolean JNICALL

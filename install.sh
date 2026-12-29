@@ -59,7 +59,6 @@ WM_CORE_PKGS=(
   waybar                  # Event-driven status bar (zero polling scripts)
   foot                    # Fast Wayland-native C terminal
   fuzzel                  # Pure C app launcher + dmenu picker
-  mako                    # Tiny Wayland notification daemon
   swaybg                  # Static wallpaper renderer
   kanshi                  # Automatic HDMI / DP monitor hotplug profiles
   wlr-randr               # Instant display layout switching (used by syspick --displays)
@@ -182,7 +181,6 @@ MANDATORY_CFGS=(
   foot
   kanshi
   fuzzel
-  mako
   swayidle
   swaylock
   imv
@@ -440,17 +438,22 @@ apply_gsettings() {
 
 configure_greetd() {
   local tpl="$REPO_DIR/etc/greetd/config.toml"
+  local sess="$REPO_DIR/usr/local/bin/mango-session"
+  local dropin="$REPO_DIR/etc/systemd/system/greetd.service.d/quiet.conf"
   [[ -f "$tpl" ]] || return 0
   if [[ $DRY_RUN -eq 1 ]]; then
-    echo "  [dry]  install /etc/greetd/config.toml (user=$USER, initial_session=mango, fallback=tuigreet)"
+    echo "  [dry]  install /usr/local/bin/mango-session + /etc/greetd/config.toml + greetd quiet drop-in"
     echo "  [dry]  sudo systemctl enable greetd.service"
     return
   fi
+  [[ -f "$sess" ]] && sudo install -Dm755 "$sess" /usr/local/bin/mango-session
+  [[ -f "$dropin" ]] && sudo install -Dm644 "$dropin" /etc/systemd/system/greetd.service.d/quiet.conf
   sudo mkdir -p /etc/greetd
   sed "s/__USER__/$USER/g" "$tpl" | sudo tee /etc/greetd/config.toml >/dev/null
+  sudo systemctl daemon-reload 2>/dev/null || true
   sudo systemctl disable sddm.service >/dev/null 2>&1 || true
   sudo systemctl enable greetd.service
-  echo "  [ok]   Configured /etc/greetd/config.toml and enabled greetd.service."
+  echo "  [ok]   Configured /etc/greetd/config.toml (quiet mango-session) and enabled greetd.service."
 }
 
 configure_plymouth() {
@@ -701,7 +704,7 @@ build_wl_widgets() {
   # shellcheck disable=SC2086
   gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/calpick"   "$dir/calpick.c"   "$bdir"/*.c $common_flags -lm
   # shellcheck disable=SC2086
-  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/audiopick" "$dir/audiopick.c" "$bdir"/*.c $common_flags -lm
+  gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/audiopick" "$dir/audiopick.c" "$bdir"/*.c $common_flags $(pkg-config --cflags --libs libsystemd) -lm
   # shellcheck disable=SC2086
   gcc -O2 -Wall -Wextra -I"$bdir" -I"$dir" -o "$HOME/.local/bin/btpick"    "$dir/btpick.c"    "$bdir"/*.c $common_flags $(pkg-config --cflags --libs libsystemd) -lm -lpthread
   # shellcheck disable=SC2086
@@ -748,6 +751,33 @@ build_wl_widgets() {
     else
       make -C "$bardir" install >/dev/null && make -C "$bardir" clean >/dev/null
       echo "  [ok]   Built pure-Wayland status bar: wlbar."
+    fi
+  fi
+
+  local ndir="$SRC_DIR/wlnotify"
+  if [[ -d "$ndir" ]]; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "  [dry]  make -C $ndir install -> ~/.local/bin/{wlnotify,wlnotifyctl,wlnotifypick} + D-Bus/systemd units"
+    else
+      make -C "$ndir" install >/dev/null && make -C "$ndir" clean >/dev/null
+      install -Dm644 "$REPO_DIR/.local/share/dbus-1/services/org.freedesktop.Notifications.service" \
+        "$HOME/.local/share/dbus-1/services/org.freedesktop.Notifications.service"
+      mkdir -p "$HOME/.config/systemd/user"
+      ln -sfn "$REPO_DIR/.config/systemd/user/wlnotify.service" \
+        "$HOME/.config/systemd/user/wlnotify.service"
+      systemctl --user daemon-reload 2>/dev/null || true
+      busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig 2>/dev/null || true
+      echo "  [ok]   Built pure-Wayland notification daemon: wlnotify, wlnotifyctl, wlnotifypick."
+    fi
+  fi
+
+  local spotdir="$SRC_DIR/wlspot"
+  if [[ -d "$spotdir" ]]; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "  [dry]  make -C $spotdir install -> ~/.local/bin/{wlspot,wlspot-d,wlspotctl} + wlspot.desktop"
+    else
+      make -C "$spotdir" install >/dev/null && make -C "$spotdir" clean >/dev/null
+      echo "  [ok]   Built pure-Wayland Spotify client: wlspot, wlspot-d, wlspotctl."
     fi
   fi
 }

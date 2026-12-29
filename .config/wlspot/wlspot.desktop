@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Spotify (wlspot)
+GenericName=Music Player
+Comment=Pure-Wayland Void Rose Spotify client
+Exec=/home/gabs/.local/bin/wlspot
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=spotify;music;audio;ncspot;wlspot;
+StartupWMClass=wlspot

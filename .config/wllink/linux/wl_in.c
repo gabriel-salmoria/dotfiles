@@ -52,10 +52,11 @@ struct WlInput {
 
     OfferInfo *cur_offer;
 
-    /* XKB state for UTF-8 text typing -> keycode/shift resolution */
+    /* XKB state for UTF-8 text typing -> keycode/shift/altgr resolution */
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
     uint32_t mods_depressed;
+    uint32_t mod5_mask;
 };
 
 static uint32_t now_ms(void) {
@@ -72,11 +73,18 @@ static void upload_default_keymap(WlInput *w) {
         .rules = "evdev",
         .model = "pc105",
         .layout = "us",
-        .variant = "",
+        .variant = "altgr-intl",
         .options = "",
     };
     w->xkb_keymap = xkb_keymap_new_from_names(w->xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (!w->xkb_keymap) {
+        names.variant = "";
+        w->xkb_keymap = xkb_keymap_new_from_names(w->xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    }
     if (!w->xkb_keymap) return;
+
+    xkb_mod_index_t m5 = xkb_keymap_mod_get_index(w->xkb_keymap, "Mod5");
+    w->mod5_mask = (m5 != XKB_MOD_INVALID && m5 < 32) ? (1U << m5) : (1U << 7);
 
     char *str = xkb_keymap_get_as_string(w->xkb_keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
     if (!str) return;
@@ -102,14 +110,21 @@ static void dc_src_send(void *ud, struct ext_data_control_source_v1 *src,
     (void)src; (void)mime;
     WlInput *w = ud;
     if (w->own_data && w->own_len > 0) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
         size_t off = 0;
         while (off < w->own_len) {
             ssize_t n = write(fd, w->own_data + off, w->own_len - off);
-            if (n <= 0) {
-                if (n < 0 && errno == EINTR) continue;
-                break;
+            if (n > 0) {
+                off += (size_t)n;
+                continue;
             }
-            off += (size_t)n;
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                struct pollfd pf = { .fd = fd, .events = POLLOUT };
+                if (poll(&pf, 1, 2000) > 0 && (pf.revents & POLLOUT)) continue;
+            }
+            break;
         }
     }
     close(fd);
@@ -246,7 +261,8 @@ static void dc_dev_selection(void *ud, struct ext_data_control_device_v1 *dev,
     if (!id) return;
     OfferInfo *oi = ext_data_control_offer_v1_get_user_data(id);
     w->cur_offer = oi;
-    read_and_emit_offer(w, oi, false);
+    /* Do NOT auto-push every Ctrl+C to the phone (avoids notification spam & secret leaks);
+     * clipboard is sent explicitly via "Send Clipboard" / wllink-ctl clip. */
 }
 
 static void dc_dev_finished(void *ud, struct ext_data_control_device_v1 *dev) {
@@ -451,16 +467,137 @@ static bool ascii_to_evdev(char c, uint32_t *out_key, bool *out_shift) {
     return false;
 }
 
+static void tap_evdev_with_mods(WlInput *w, uint32_t key, uint32_t extra_mods) {
+    uint32_t mods = w->mods_depressed | extra_mods;
+    if (mods != w->mods_depressed) {
+        zwp_virtual_keyboard_v1_modifiers(w->vkbd, mods, 0, 0, 0);
+    }
+    zwp_virtual_keyboard_v1_key(w->vkbd, now_ms(), key, WL_KEYBOARD_KEY_STATE_PRESSED);
+    zwp_virtual_keyboard_v1_key(w->vkbd, now_ms(), key, WL_KEYBOARD_KEY_STATE_RELEASED);
+    if (mods != w->mods_depressed) {
+        zwp_virtual_keyboard_v1_modifiers(w->vkbd, w->mods_depressed, 0, 0, 0);
+    }
+}
+
+static size_t decode_utf8_cp(const char *s, size_t len, uint32_t *out_cp) {
+    uint8_t c0 = (uint8_t)s[0];
+    if (c0 < 0x80) { *out_cp = c0; return 1; }
+    if ((c0 & 0xE0) == 0xC0 && len >= 2) {
+        *out_cp = ((uint32_t)(c0 & 0x1F) << 6) | ((uint32_t)s[1] & 0x3F);
+        return 2;
+    }
+    if ((c0 & 0xF0) == 0xE0 && len >= 3) {
+        *out_cp = ((uint32_t)(c0 & 0x0F) << 12) | (((uint32_t)s[1] & 0x3F) << 6) | ((uint32_t)s[2] & 0x3F);
+        return 3;
+    }
+    if ((c0 & 0xF8) == 0xF0 && len >= 4) {
+        *out_cp = ((uint32_t)(c0 & 0x07) << 18) | (((uint32_t)s[1] & 0x3F) << 12)
+                | (((uint32_t)s[2] & 0x3F) << 6) | ((uint32_t)s[3] & 0x3F);
+        return 4;
+    }
+    *out_cp = 0;
+    return 1;
+}
+
+static bool lookup_xkb_direct(WlInput *w, uint32_t cp, uint32_t *out_evdev, uint32_t *out_mods) {
+    if (!w->xkb_keymap) return false;
+    xkb_keysym_t target = xkb_utf32_to_keysym(cp);
+    if (target == XKB_KEY_NoSymbol) return false;
+    xkb_keycode_t min_kc = xkb_keymap_min_keycode(w->xkb_keymap);
+    xkb_keycode_t max_kc = xkb_keymap_max_keycode(w->xkb_keymap);
+    for (xkb_keycode_t kc = min_kc; kc <= max_kc; kc++) {
+        if (kc < 8) continue;
+        xkb_level_index_t nlv = xkb_keymap_num_levels_for_key(w->xkb_keymap, kc, 0);
+        if (nlv > 4) nlv = 4;
+        for (xkb_level_index_t lv = 0; lv < nlv; lv++) {
+            const xkb_keysym_t *syms = NULL;
+            int n = xkb_keymap_key_get_syms_by_level(w->xkb_keymap, kc, 0, lv, &syms);
+            for (int i = 0; i < n; i++) {
+                if (syms[i] == target) {
+                    *out_evdev = (uint32_t)(kc - 8);
+                    *out_mods = ((lv & 1U) ? 1U : 0U) | ((lv & 2U) ? w->mod5_mask : 0U);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool lookup_dead_accent(uint32_t cp, uint32_t *dead_key, bool *dead_shift, char *base) {
+    static const struct { uint32_t cp; uint16_t dk; uint8_t dsh; char ch; } map[] = {
+        /* Grave (AltGr + `) */
+        { 0x00E0, KEY_GRAVE, 0, 'a' }, { 0x00C0, KEY_GRAVE, 0, 'A' },
+        { 0x00E8, KEY_GRAVE, 0, 'e' }, { 0x00C8, KEY_GRAVE, 0, 'E' },
+        { 0x00EC, KEY_GRAVE, 0, 'i' }, { 0x00CC, KEY_GRAVE, 0, 'I' },
+        { 0x00F2, KEY_GRAVE, 0, 'o' }, { 0x00D2, KEY_GRAVE, 0, 'O' },
+        { 0x00F9, KEY_GRAVE, 0, 'u' }, { 0x00D9, KEY_GRAVE, 0, 'U' },
+        /* Tilde (AltGr + Shift + `) */
+        { 0x00E3, KEY_GRAVE, 1, 'a' }, { 0x00C3, KEY_GRAVE, 1, 'A' },
+        { 0x00F5, KEY_GRAVE, 1, 'o' }, { 0x00D5, KEY_GRAVE, 1, 'O' },
+        { 0x00F1, KEY_GRAVE, 1, 'n' }, { 0x00D1, KEY_GRAVE, 1, 'N' },
+        /* Circumflex (AltGr + 6) */
+        { 0x00E2, KEY_6, 0, 'a' }, { 0x00C2, KEY_6, 0, 'A' },
+        { 0x00EA, KEY_6, 0, 'e' }, { 0x00CA, KEY_6, 0, 'E' },
+        { 0x00EE, KEY_6, 0, 'i' }, { 0x00CE, KEY_6, 0, 'I' },
+        { 0x00F4, KEY_6, 0, 'o' }, { 0x00D4, KEY_6, 0, 'O' },
+        { 0x00FB, KEY_6, 0, 'u' }, { 0x00DB, KEY_6, 0, 'U' },
+        /* Acute (AltGr + ') */
+        { 0x00E1, KEY_APOSTROPHE, 0, 'a' }, { 0x00C1, KEY_APOSTROPHE, 0, 'A' },
+        { 0x00E9, KEY_APOSTROPHE, 0, 'e' }, { 0x00C9, KEY_APOSTROPHE, 0, 'E' },
+        { 0x00ED, KEY_APOSTROPHE, 0, 'i' }, { 0x00CD, KEY_APOSTROPHE, 0, 'I' },
+        { 0x00F3, KEY_APOSTROPHE, 0, 'o' }, { 0x00D3, KEY_APOSTROPHE, 0, 'O' },
+        { 0x00FA, KEY_APOSTROPHE, 0, 'u' }, { 0x00DA, KEY_APOSTROPHE, 0, 'U' },
+        /* Diaeresis (AltGr + Shift + ') */
+        { 0x00E4, KEY_APOSTROPHE, 1, 'a' }, { 0x00C4, KEY_APOSTROPHE, 1, 'A' },
+        { 0x00EB, KEY_APOSTROPHE, 1, 'e' }, { 0x00CB, KEY_APOSTROPHE, 1, 'E' },
+        { 0x00EF, KEY_APOSTROPHE, 1, 'i' }, { 0x00CF, KEY_APOSTROPHE, 1, 'I' },
+        { 0x00F6, KEY_APOSTROPHE, 1, 'o' }, { 0x00D6, KEY_APOSTROPHE, 1, 'O' },
+        { 0x00FC, KEY_APOSTROPHE, 1, 'u' }, { 0x00DC, KEY_APOSTROPHE, 1, 'U' },
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        if (map[i].cp == cp) {
+            *dead_key = map[i].dk;
+            *dead_shift = (map[i].dsh != 0);
+            *base = map[i].ch;
+            return true;
+        }
+    }
+    return false;
+}
+
 void wl_in_key_utf8(WlInput *w, const char *utf8, size_t len) {
     if (!w || !w->vkbd || !utf8 || len == 0) return;
-    for (size_t i = 0; i < len; i++) {
-        uint32_t key = 0;
-        bool need_shift = false;
-        if (ascii_to_evdev(utf8[i], &key, &need_shift)) {
-            if (need_shift) zwp_virtual_keyboard_v1_modifiers(w->vkbd, w->mods_depressed | 1U, 0, 0, 0);
-            zwp_virtual_keyboard_v1_key(w->vkbd, now_ms(), key, WL_KEYBOARD_KEY_STATE_PRESSED);
-            zwp_virtual_keyboard_v1_key(w->vkbd, now_ms(), key, WL_KEYBOARD_KEY_STATE_RELEASED);
-            if (need_shift) zwp_virtual_keyboard_v1_modifiers(w->vkbd, w->mods_depressed, 0, 0, 0);
+    size_t i = 0;
+    while (i < len) {
+        uint32_t cp = 0;
+        size_t adv = decode_utf8_cp(utf8 + i, len - i, &cp);
+        i += adv;
+        if (cp == 0) continue;
+
+        if (cp < 0x80) {
+            uint32_t key = 0;
+            bool need_shift = false;
+            if (ascii_to_evdev((char)cp, &key, &need_shift)) {
+                tap_evdev_with_mods(w, key, need_shift ? 1U : 0U);
+            }
+            continue;
+        }
+        uint32_t evdev = 0, emods = 0;
+        if (lookup_xkb_direct(w, cp, &evdev, &emods)) {
+            tap_evdev_with_mods(w, evdev, emods);
+            continue;
+        }
+        uint32_t dk = 0;
+        bool dsh = false;
+        char base = 0;
+        if (lookup_dead_accent(cp, &dk, &dsh, &base)) {
+            uint32_t bkey = 0;
+            bool bsh = false;
+            if (ascii_to_evdev(base, &bkey, &bsh)) {
+                tap_evdev_with_mods(w, dk, w->mod5_mask | (dsh ? 1U : 0U));
+                tap_evdev_with_mods(w, bkey, bsh ? 1U : 0U);
+            }
         }
     }
     wl_display_flush(w->display);
