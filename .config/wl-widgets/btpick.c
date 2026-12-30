@@ -45,6 +45,10 @@ typedef enum {
 typedef struct {
     bool full;
     sd_bus *bus;
+    sd_bus_slot *bt_prop_slot;
+    sd_bus_slot *bt_om_slot;
+    sd_bus_slot *bt_owner_slot;
+    bool bt_sig_dirty;
     char adapter_path[128];
     bool powered;
     bool discovering;
@@ -536,17 +540,103 @@ static void sync_size(WlCard *card, BtState *s) {
     wl_card_set_size(card, w, card_h);
 }
 
+static bool bt_sig_is_relevant(const BtState *s, sd_bus_message *m) {
+    if (!m) return true;
+    const char *mem = sd_bus_message_get_member(m);
+    if (!mem) return true;
+    if (strcmp(mem, "InterfacesAdded") == 0 ||
+        strcmp(mem, "InterfacesRemoved") == 0 ||
+        strcmp(mem, "NameOwnerChanged") == 0) {
+        return true;
+    }
+    if (strcmp(mem, "PropertiesChanged") != 0) return false;
+    const char *iface = NULL;
+    if (sd_bus_message_read(m, "s", &iface) < 0 || !iface) return false;
+    if (strcmp(iface, "org.bluez.Adapter1") == 0 ||
+        strcmp(iface, "org.bluez.Battery1") == 0) {
+        return true;
+    }
+    if (strcmp(iface, "org.bluez.Device1") != 0) return false;
+
+    bool relevant = false;
+    if (sd_bus_message_enter_container(m, 'a', "{sv}") >= 0) {
+        while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+            const char *k = NULL;
+            if (sd_bus_message_read(m, "s", &k) >= 0 && k) {
+                if (strcmp(k, "Connected") == 0 ||
+                    strcmp(k, "Paired") == 0 ||
+                    strcmp(k, "Alias") == 0 ||
+                    strcmp(k, "Name") == 0 ||
+                    (s->discovering && strcmp(k, "RSSI") == 0)) {
+                    relevant = true;
+                }
+            }
+            sd_bus_message_skip(m, "v");
+            sd_bus_message_exit_container(m);
+            if (relevant) break;
+        }
+        sd_bus_message_exit_container(m);
+    }
+    return relevant;
+}
+
+static int bt_on_signal(sd_bus_message *m, void *ud, sd_bus_error *err) {
+    (void)err;
+    BtState *s = (BtState *)ud;
+    if (bt_sig_is_relevant(s, m)) s->bt_sig_dirty = true;
+    return 0;
+}
+
+static void bt_drain_bus(BtState *s) {
+    if (!s || !s->bus) return;
+    while (sd_bus_process(s->bus, NULL) > 0) {}
+}
+
 static void cb_before_loop(WlCard *card, void *ud) {
     BtState *s = (BtState *)ud;
-    if (sd_bus_open_system(&s->bus) >= 0) {
+    if (sd_bus_open_system(&s->bus) >= 0 && s->bus) {
+        sd_bus_set_method_call_timeout(s->bus, 1500000ULL);
+        sd_bus_add_match(s->bus, &s->bt_prop_slot,
+                         "type='signal',sender='org.bluez',"
+                         "interface='org.freedesktop.DBus.Properties',"
+                         "member='PropertiesChanged'", bt_on_signal, s);
+        sd_bus_add_match(s->bus, &s->bt_om_slot,
+                         "type='signal',sender='org.bluez',"
+                         "interface='org.freedesktop.DBus.ObjectManager'", bt_on_signal, s);
+        sd_bus_add_match(s->bus, &s->bt_owner_slot,
+                         "type='signal',sender='org.freedesktop.DBus',"
+                         "interface='org.freedesktop.DBus',"
+                         "member='NameOwnerChanged',arg0='org.bluez'", bt_on_signal, s);
         bt_refresh(s);
         if (s->full && s->powered) {
             start_agent(s);
             bt_set_discovery(s, true);
             card->tick_ms = 900;
         }
+        bt_drain_bus(s);
+        s->bt_sig_dirty = false;
+        card->has_extra_fd = true;
+        card->extra_fd = sd_bus_get_fd(s->bus);
     }
     sync_size(card, s);
+}
+
+static void cb_extra_fd(WlCard *card, void *ud) {
+    BtState *s = (BtState *)ud;
+    if (!s->bus) return;
+    bool refreshed = false;
+    for (int pass = 0; pass < 3; pass++) {
+        s->bt_sig_dirty = false;
+        bt_drain_bus(s);
+        if (!s->bt_sig_dirty) break;
+        bt_refresh(s);
+        refreshed = true;
+    }
+    bt_drain_bus(s);
+    if (refreshed) {
+        sync_size(card, s);
+        wl_card_redraw(card);
+    }
 }
 
 static void cb_tick(WlCard *card, void *ud) {
@@ -564,6 +654,7 @@ static void cb_tick(WlCard *card, void *ud) {
 
     if (was_dirty || (s->discovering && !has_pair)) {
         bt_refresh(s);
+        bt_drain_bus(s);
         sync_size(card, s);
         wl_card_redraw(card);
     }
@@ -812,6 +903,7 @@ static void toggle_full(WlCard *card, BtState *s) {
         card->tick_ms = 0;
     }
     bt_refresh(s);
+    bt_drain_bus(s);
     sync_size(card, s);
 }
 
@@ -843,6 +935,7 @@ static void cb_click(WlCard *card, double cx, double cy, uint32_t btn, void *ud)
         bt_set_powered(s, !s->powered);
         bt_refresh(s);
         if (s->full && s->powered) { start_agent(s); bt_set_discovery(s, true); card->tick_ms = 900; }
+        bt_drain_bus(s);
         sync_size(card, s);
         return;
     }
@@ -970,11 +1063,15 @@ int main(int argc, char **argv) {
         .on_scroll      = cb_scroll,
         .on_key         = cb_key,
         .on_tick        = cb_tick,
+        .on_extra_fd    = cb_extra_fd,
     };
 
     int rc = wl_card_run(&card);
     bt_set_discovery(&s, false);
     stop_agent(&s);
+    if (s.bt_prop_slot)  sd_bus_slot_unref(s.bt_prop_slot);
+    if (s.bt_om_slot)    sd_bus_slot_unref(s.bt_om_slot);
+    if (s.bt_owner_slot) sd_bus_slot_unref(s.bt_owner_slot);
     if (s.bus) sd_bus_unref(s.bus);
     pthread_cond_destroy(&s.pair_cv);
     pthread_mutex_destroy(&s.mu);

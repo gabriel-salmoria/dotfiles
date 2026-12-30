@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Games (wlplay)
+Comment=Pure-Wayland Steam & Proton game launcher
+Exec=/home/gabs/.local/bin/wlplay
+Icon=applications-games
+Terminal=false
+Categories=Game;
+StartupWMClass=wlplay

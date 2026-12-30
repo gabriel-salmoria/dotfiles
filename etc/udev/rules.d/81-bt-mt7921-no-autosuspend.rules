@@ -1,0 +1,2 @@
+# Keep MediaTek MT7921 Bluetooth USB controller out of runtime autosuspend (0 MB overhead)
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="04ca", ATTR{idProduct}=="3802", TEST=="power/control", ATTR{power/control}="on"

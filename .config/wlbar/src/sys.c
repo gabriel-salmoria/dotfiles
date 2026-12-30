@@ -28,8 +28,12 @@ struct SysMon {
     sd_bus *sys_bus;
     sd_bus *sess_bus; /* borrowed from main */
     sd_bus_slot *iwd_slot;
-    sd_bus_slot *bt_slot;
+    sd_bus_slot *bt_prop_slot;
+    sd_bus_slot *bt_om_slot;
+    sd_bus_slot *bt_owner_slot;
     sd_bus_slot *mako_slot;
+    bool iwd_need_refresh;
+    bool bt_need_refresh;
 
     struct udev *udev;
     struct udev_monitor *udev_mon;
@@ -509,7 +513,6 @@ static bool refresh_bluez(SysMon *s) {
         s->bt_kind = BT_OFF;
         s->bt_alias[0] = '\0';
         s->bt_battery = -1;
-    s->phone_battery = -1;
         return ch;
     }
 
@@ -693,14 +696,55 @@ bool sys_click_status(SysMon *s) {
 static int on_iwd_signal(sd_bus_message *m, void *ud, sd_bus_error *err) {
     (void)m; (void)err;
     SysMon *s = ud;
-    if (refresh_iwd(s)) s->dirty_from_cb = true;
+    s->iwd_need_refresh = true;
     return 0;
 }
 
+static bool bt_signal_is_relevant(sd_bus_message *m) {
+    if (!m) return true;
+    const char *mem = sd_bus_message_get_member(m);
+    if (!mem) return true;
+    if (strcmp(mem, "InterfacesAdded") == 0 ||
+        strcmp(mem, "InterfacesRemoved") == 0 ||
+        strcmp(mem, "NameOwnerChanged") == 0) {
+        return true;
+    }
+    if (strcmp(mem, "PropertiesChanged") != 0) return false;
+
+    const char *iface = NULL;
+    if (sd_bus_message_read(m, "s", &iface) < 0 || !iface) return false;
+    if (strcmp(iface, "org.bluez.Adapter1") == 0 ||
+        strcmp(iface, "org.bluez.Battery1") == 0) {
+        return true;
+    }
+    if (strcmp(iface, "org.bluez.Device1") != 0) return false;
+
+    /* Ignore RSSI/discovery noise; only refresh on connection/identity state changes */
+    bool relevant = false;
+    if (sd_bus_message_enter_container(m, 'a', "{sv}") >= 0) {
+        while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+            const char *k = NULL;
+            if (sd_bus_message_read(m, "s", &k) >= 0 && k) {
+                if (strcmp(k, "Connected") == 0 ||
+                    strcmp(k, "Alias") == 0 ||
+                    strcmp(k, "Name") == 0 ||
+                    strcmp(k, "Paired") == 0) {
+                    relevant = true;
+                }
+            }
+            sd_bus_message_skip(m, "v");
+            sd_bus_message_exit_container(m);
+            if (relevant) break;
+        }
+        sd_bus_message_exit_container(m);
+    }
+    return relevant;
+}
+
 static int on_bt_signal(sd_bus_message *m, void *ud, sd_bus_error *err) {
-    (void)m; (void)err;
+    (void)err;
     SysMon *s = ud;
-    if (refresh_bluez(s)) s->dirty_from_cb = true;
+    if (bt_signal_is_relevant(m)) s->bt_need_refresh = true;
     return 0;
 }
 
@@ -766,12 +810,22 @@ SysMon *sys_create(sd_bus *sess_bus) {
         }
     }
 
-    /* System sd-bus for iwd + BlueZ */
+    /* System sd-bus for iwd + BlueZ (capped RPC timeout so daemon hiccups never freeze bar) */
     if (sd_bus_open_system(&s->sys_bus) >= 0 && s->sys_bus) {
+        sd_bus_set_method_call_timeout(s->sys_bus, 1500000ULL);
         sd_bus_add_match(s->sys_bus, &s->iwd_slot,
                          "type='signal',sender='net.connman.iwd'", on_iwd_signal, s);
-        sd_bus_add_match(s->sys_bus, &s->bt_slot,
-                         "type='signal',sender='org.bluez'", on_bt_signal, s);
+        sd_bus_add_match(s->sys_bus, &s->bt_prop_slot,
+                         "type='signal',sender='org.bluez',"
+                         "interface='org.freedesktop.DBus.Properties',"
+                         "member='PropertiesChanged'", on_bt_signal, s);
+        sd_bus_add_match(s->sys_bus, &s->bt_om_slot,
+                         "type='signal',sender='org.bluez',"
+                         "interface='org.freedesktop.DBus.ObjectManager'", on_bt_signal, s);
+        sd_bus_add_match(s->sys_bus, &s->bt_owner_slot,
+                         "type='signal',sender='org.freedesktop.DBus',"
+                         "interface='org.freedesktop.DBus',"
+                         "member='NameOwnerChanged',arg0='org.bluez'", on_bt_signal, s);
     }
 
     /* Session sd-bus match for wlnotify DND changes */
@@ -794,15 +848,24 @@ SysMon *sys_create(sd_bus *sess_bus) {
     refresh_bluez(s);
     sys_refresh_status(s);
     sys_refresh_phone(s);
+
+    /* Drain any NameAcquired / queued signals pulled into rqueue by initial sync calls */
+    if (s->sys_bus) {
+        while (sd_bus_process(s->sys_bus, NULL) > 0) {}
+        s->bt_need_refresh = false;
+        s->iwd_need_refresh = false;
+    }
     return s;
 }
 
 void sys_destroy(SysMon *s) {
     if (!s) return;
-    if (s->mako_slot) sd_bus_slot_unref(s->mako_slot);
-    if (s->iwd_slot)  sd_bus_slot_unref(s->iwd_slot);
-    if (s->bt_slot)   sd_bus_slot_unref(s->bt_slot);
-    if (s->sys_bus)   sd_bus_unref(s->sys_bus);
+    if (s->mako_slot)     sd_bus_slot_unref(s->mako_slot);
+    if (s->iwd_slot)      sd_bus_slot_unref(s->iwd_slot);
+    if (s->bt_prop_slot)  sd_bus_slot_unref(s->bt_prop_slot);
+    if (s->bt_om_slot)    sd_bus_slot_unref(s->bt_om_slot);
+    if (s->bt_owner_slot) sd_bus_slot_unref(s->bt_owner_slot);
+    if (s->sys_bus)       sd_bus_unref(s->sys_bus);
     if (s->udev_mon)  udev_monitor_unref(s->udev_mon);
     if (s->udev)      udev_unref(s->udev);
     if (s->nl_fd >= 0)    close(s->nl_fd);
@@ -818,6 +881,16 @@ int sys_get_clock_fd(const SysMon *s)   { return s ? s->clock_fd : -1; }
 bool sys_on_sysbus(SysMon *s) {
     if (!s || !s->sys_bus) return false;
     s->dirty_from_cb = false;
+    /* Coalesce signal bursts into a single RPC per pass; never re-enter inside callback */
+    for (int pass = 0; pass < 3; pass++) {
+        s->bt_need_refresh = false;
+        s->iwd_need_refresh = false;
+        while (sd_bus_process(s->sys_bus, NULL) > 0) {}
+        if (!s->bt_need_refresh && !s->iwd_need_refresh) break;
+        if (s->bt_need_refresh && refresh_bluez(s)) s->dirty_from_cb = true;
+        if (s->iwd_need_refresh && refresh_iwd(s)) s->dirty_from_cb = true;
+    }
+    /* Leave sd_bus rqueue completely empty before returning to poll() */
     while (sd_bus_process(s->sys_bus, NULL) > 0) {}
     return s->dirty_from_cb;
 }

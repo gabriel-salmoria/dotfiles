@@ -2240,7 +2240,7 @@ static void draw_overlays(AppUi *ui, cairo_t *cr) {
         double mw = 216.0;
         double mh = 12.0;
         for (int i = 0; i < ui->menu_count; i++) mh += 28.0 + (ui->menu_items[i].sep ? 9.0 : 0.0);
-        cr_fill_rounded(cr, ui->menu_x, ui->menu_y, mw, mh, 10.0, th->surface);
+        cr_fill_rounded(cr, ui->menu_x, ui->menu_y, mw, mh, 10.0, th->bg);
         cr_stroke_rounded(cr, ui->menu_x, ui->menu_y, mw, mh, 10.0, 1.0, th->border);
 
         double my = ui->menu_y + 6.0;
@@ -2283,7 +2283,7 @@ static void draw_overlays(AppUi *ui, cairo_t *cr) {
             if (sy + sh > ui->lh - PLAYER_H - 8.0) sy = ui->lh - PLAYER_H - sh - 8.0;
             if (sy < TOPBAR_H + 6.0) sy = TOPBAR_H + 6.0;
 
-            cr_fill_rounded(cr, sx, sy, sw, sh, 10.0, th->surface);
+            cr_fill_rounded(cr, sx, sy, sw, sh, 10.0, th->bg);
             cr_stroke_rounded(cr, sx, sy, sw, sh, 10.0, 1.0, th->border);
             if (total_owned == 0) {
                 cr_draw_text(&ui->ren, cr, sx + 14, sy + 20, sw - 28, 11.5, false, th->muted,
@@ -2321,7 +2321,7 @@ static void draw_overlays(AppUi *ui, cairo_t *cr) {
             if (sy + sh > ui->lh - PLAYER_H - 8.0) sy = ui->lh - PLAYER_H - sh - 8.0;
             if (sy < TOPBAR_H + 6.0) sy = TOPBAR_H + 6.0;
 
-            cr_fill_rounded(cr, sx, sy, sw, sh, 10.0, th->surface);
+            cr_fill_rounded(cr, sx, sy, sw, sh, 10.0, th->bg);
             cr_stroke_rounded(cr, sx, sy, sw, sh, 10.0, 1.0, th->border);
             for (int idx = 0; idx < an; idx++) {
                 double ry = sy + 6.0 + idx * 28.0;
@@ -2335,7 +2335,7 @@ static void draw_overlays(AppUi *ui, cairo_t *cr) {
         double mw = 196.0;
         double mh = 12.0;
         for (int i = 0; i < ui->pl_menu_count; i++) mh += 28.0 + (ui->pl_menu_items[i].sep ? 9.0 : 0.0);
-        cr_fill_rounded(cr, ui->menu_x, ui->menu_y, mw, mh, 10.0, th->surface);
+        cr_fill_rounded(cr, ui->menu_x, ui->menu_y, mw, mh, 10.0, th->bg);
         cr_stroke_rounded(cr, ui->menu_x, ui->menu_y, mw, mh, 10.0, 1.0, th->border);
 
         double my = ui->menu_y + 6.0;
@@ -2357,8 +2357,8 @@ static void draw_overlays(AppUi *ui, cairo_t *cr) {
         double mw = 360.0, mh = 136.0;
         double ox = floor((ui->lw - mw) * 0.5);
         double oy = floor((ui->lh - mh) * 0.44);
-        cr_fill_rounded(cr, ox, oy, mw, mh, 12.0, th->surface);
-        cr_stroke_rounded(cr, ox, oy, mw, mh, 12.0, 1.0, th->border_strong);
+        cr_fill_rounded(cr, ox, oy, mw, mh, 10.0, th->bg);
+        cr_stroke_rounded(cr, ox, oy, mw, mh, 10.0, 1.0, th->border);
         cr_draw_text(&ui->ren, cr, ox + 18, oy + 24, mw - 36, 13.0, true, th->fg_bright, ALIGN_LEFT,
                      is_ren ? "Rename Playlist" : "New Playlist");
 
@@ -2377,7 +2377,7 @@ static void draw_overlays(AppUi *ui, cairo_t *cr) {
     } else if (ui->overlay == OV_SETTINGS) {
         double px, py, pw, ph;
         settings_popover_rect(ui, &px, &py, &pw, &ph);
-        cr_fill_rounded(cr, px, py, pw, ph, 10.0, th->surface);
+        cr_fill_rounded(cr, px, py, pw, ph, 10.0, th->bg);
         cr_stroke_rounded(cr, px, py, pw, ph, 10.0, 1.0, th->border);
 
         const DaemonSettings *ds = &ui->player.settings;
@@ -2472,7 +2472,7 @@ static void draw_overlays(AppUi *ui, cairo_t *cr) {
         if (tw > ui->lw - 40.0) tw = ui->lw - 40.0;
         double tx = ui->lw - tw - 16.0;
         double ty = ui->lh - PLAYER_H - 40.0;
-        cr_fill_rounded(cr, tx, ty, tw, 28.0, 8.0, th->surface);
+        cr_fill_rounded(cr, tx, ty, tw, 28.0, 8.0, th->bg);
         cr_stroke_rounded(cr, tx, ty, tw, 28.0, 8.0, 1.0, ui->toast_is_err ? th->danger : th->border);
         cr_draw_text(&ui->ren, cr, tx + 14.0, ty + 14.0, tw - 28.0, 11.5, false,
                      ui->toast_is_err ? th->danger : th->fg, ALIGN_LEFT, ui->toast);

@@ -442,7 +442,22 @@ int main(int argc, char **argv) {
 
     wl_bar_mark_dirty(app.bar);
 
+    /* Drain any initial queued replies on session bus before entering poll() */
+    if (app.sess_bus) {
+        while (sd_bus_process(app.sess_bus, NULL) > 0) {}
+        (void)tray_consume_dirty(app.tray);
+        (void)sys_consume_dirty(app.sys);
+    }
+
     while (app.running) {
+        /* Drain any session-bus messages pulled into rqueue by synchronous calls */
+        if (app.sess_bus && sd_bus_process(app.sess_bus, NULL) > 0) {
+            while (sd_bus_process(app.sess_bus, NULL) > 0) {}
+            if (tray_consume_dirty(app.tray) || sys_consume_dirty(app.sys)) {
+                wl_bar_mark_dirty(app.bar);
+            }
+        }
+
         wl_bar_render_if_needed(app.bar);
         wl_bar_flush(app.bar);
 

@@ -309,8 +309,34 @@ static void clean_device_name(char *s) {
 
 static void shorten_profile_desc(const char *raw, char *out, size_t sz) {
     if (strcmp(raw, "Off") == 0) { snprintf(out, sz, "Off"); return; }
-    if (strstr(raw, "A2DP Sink")) { snprintf(out, sz, "A2DP Stereo"); return; }
-    if (strstr(raw, "Headset Head Unit")) { snprintf(out, sz, "Handsfree Mic"); return; }
+    if (strstr(raw, "A2DP Sink")) {
+        const char *c = strstr(raw, "codec ");
+        if (c) {
+            c += 6;
+            const char *e = strchr(c, ')');
+            int len = e ? (int)(e - c) : (int)strlen(c);
+            if (len > 0 && len < 40) {
+                snprintf(out, sz, "A2DP · %.*s", len, c);
+                return;
+            }
+        }
+        snprintf(out, sz, "A2DP Stereo");
+        return;
+    }
+    if (strstr(raw, "Headset Head Unit")) {
+        const char *c = strstr(raw, "codec ");
+        if (c) {
+            c += 6;
+            const char *e = strchr(c, ')');
+            int len = e ? (int)(e - c) : (int)strlen(c);
+            if (len > 0 && len < 40) {
+                snprintf(out, sz, "Handsfree · %.*s", len, c);
+                return;
+            }
+        }
+        snprintf(out, sz, "Handsfree Mic");
+        return;
+    }
     if (strstr(raw, "Analog Stereo Duplex")) { snprintf(out, sz, "Analog Duplex"); return; }
     if (strstr(raw, "Analog Stereo Output")) { snprintf(out, sz, "Analog Out"); return; }
     if (strstr(raw, "Analog Stereo Input"))  { snprintf(out, sz, "Analog In"); return; }
@@ -474,7 +500,7 @@ static void parse_pactl_nodes(AudioState *s, const char *kind, const char *cur_n
                 AudioNode *n = &arr[(*count)++];
                 n->idx = cur_idx;
                 snprintf(n->pw_name, sizeof(n->pw_name), "%s", pw_name);
-                snprintf(n->name, sizeof(n->name), "%s", desc[0] ? desc : pw_name);
+                snprintf(n->name, sizeof(n->name), "%.95s", desc[0] ? desc : pw_name);
                 clean_device_name(n->name);
                 n->vol = vol;
                 n->muted = muted;
@@ -842,8 +868,10 @@ static void refresh_streams_and_cards(AudioState *s) {
             a->sink_idx = default_sink_idx(s);
             a->vol = 1.0;
             a->muted = false;
-            snprintf(a->name, sizeof(a->name), "%.95s", mp->app);
-            snprintf(a->app_key, sizeof(a->app_key), "%.47s", mp->app_key);
+            memcpy(a->name, mp->app, sizeof(a->name) - 1);
+            a->name[sizeof(a->name) - 1] = '\0';
+            memcpy(a->app_key, mp->app_key, sizeof(a->app_key) - 1);
+            a->app_key[sizeof(a->app_key) - 1] = '\0';
 
             for (int r = 0; r < s->nrules; r++) {
                 if (strcmp(s->rules[r].app_key, a->app_key) == 0) {

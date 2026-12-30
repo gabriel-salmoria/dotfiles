@@ -117,6 +117,7 @@ typedef struct {
     void (*on_key)(WlCard *card, xkb_keysym_t sym, const char *utf8, bool ctrl, bool shift, void *ud);
     void (*on_before_loop)(WlCard *card, void *ud);
     void (*on_tick)(WlCard *card, void *ud);
+    void (*on_extra_fd)(WlCard *card, void *ud);
 } WlCardCallbacks;
 
 struct WlCard {
@@ -196,6 +197,8 @@ struct WlCard {
     bool bench_mode;
     double t_start_ms;
     int tick_ms;
+    bool has_extra_fd;
+    int extra_fd;
 };
 
 static volatile sig_atomic_t wl_card_running = 1;
@@ -1398,8 +1401,12 @@ static inline int wl_card_run(WlCard *c) {
             timeout = (elapsed >= (double)c->tick_ms) ? 0 : (int)((double)c->tick_ms - elapsed);
         }
 
-        struct pollfd pfd = { .fd = wl_fd, .events = POLLIN };
-        int ret = poll(&pfd, 1, timeout);
+        struct pollfd pfds[2] = {
+            { .fd = wl_fd, .events = POLLIN },
+            { .fd = (c->has_extra_fd && c->extra_fd >= 0 && c->cb.on_extra_fd) ? c->extra_fd : -1, .events = POLLIN },
+        };
+        nfds_t nfds = (pfds[1].fd >= 0) ? 2 : 1;
+        int ret = poll(pfds, nfds, timeout);
         if (ret < 0) {
             wl_display_cancel_read(c->display);
             if (errno == EINTR) {
@@ -1414,11 +1421,14 @@ static inline int wl_card_run(WlCard *c) {
             }
             break;
         }
-        if (ret > 0 && (pfd.revents & POLLIN)) {
+        if (ret > 0 && (pfds[0].revents & POLLIN)) {
             if (wl_display_read_events(c->display) < 0) break;
             wl_display_dispatch_pending(c->display);
         } else {
             wl_display_cancel_read(c->display);
+        }
+        if (ret > 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) && c->cb.on_extra_fd) {
+            c->cb.on_extra_fd(c, c->ud);
         }
         if (c->tick_ms > 0 && c->cb.on_tick && (wl_now_ms() - last_tick) >= (double)c->tick_ms) {
             last_tick = wl_now_ms();

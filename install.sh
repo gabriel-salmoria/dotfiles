@@ -518,8 +518,18 @@ configure_bluetooth_notify() {
   fi
   sudo install -Dm755 "$bin" /usr/local/bin/bt-notify
   sudo install -Dm644 "$rule" /etc/udev/rules.d/99-bluetooth-notify.rules
+  if [[ -f "$REPO_DIR/etc/bluetooth/main.conf" ]]; then
+    sudo install -Dm644 "$REPO_DIR/etc/bluetooth/main.conf" /etc/bluetooth/main.conf
+  fi
+  if [[ -f "$REPO_DIR/etc/modprobe.d/btusb.conf" ]]; then
+    sudo install -Dm644 "$REPO_DIR/etc/modprobe.d/btusb.conf" /etc/modprobe.d/btusb.conf
+  fi
+  if [[ -f "$REPO_DIR/etc/udev/rules.d/81-bt-mt7921-no-autosuspend.rules" ]]; then
+    sudo install -Dm644 "$REPO_DIR/etc/udev/rules.d/81-bt-mt7921-no-autosuspend.rules" /etc/udev/rules.d/81-bt-mt7921-no-autosuspend.rules
+  fi
   sudo udevadm control --reload
-  echo "  [ok]   Configured zero-overhead udev Bluetooth connect/disconnect notifications."
+  sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=04ca --attr-match=idProduct=3802 --action=add || true
+  echo "  [ok]   Configured Bluetooth notifications, MT7921 no-autosuspend, and fast link timeout."
 }
 
 configure_battery_notify() {
@@ -546,11 +556,14 @@ configure_power_memory_tuning() {
   sudo install -Dm644 "$REPO_DIR/etc/systemd/zram-generator.conf" /etc/systemd/zram-generator.conf
   sudo install -Dm644 "$REPO_DIR/etc/systemd/journald.conf.d/10-size.conf" /etc/systemd/journald.conf.d/10-size.conf
   sudo install -Dm644 "$REPO_DIR/etc/systemd/coredump.conf.d/10-disable.conf" /etc/systemd/coredump.conf.d/10-disable.conf
+  sudo install -Dm644 "$REPO_DIR/etc/security/limits.d/99-pipewire-rt.conf" /etc/security/limits.d/99-pipewire-rt.conf
+  sudo install -Dm644 "$REPO_DIR/etc/systemd/system/user@.service.d/10-rt.conf" /etc/systemd/system/user@.service.d/10-rt.conf
+  sudo systemctl daemon-reload
   sudo udevadm control --reload
   sudo udevadm trigger --subsystem-match=pci --action=add
   sudo sysctl --system >/dev/null
   sudo systemctl restart systemd-journald.service || true
-  echo "  [ok]   Configured PCI runtime PM, zram/sysctl tuning, and journald/coredump caps."
+  echo "  [ok]   Configured PCI runtime PM, RT audio limits, zram/sysctl tuning, and journald/coredump caps."
 }
 
 configure_gamemode() {
@@ -778,6 +791,26 @@ build_wl_widgets() {
     else
       make -C "$spotdir" install >/dev/null && make -C "$spotdir" clean >/dev/null
       echo "  [ok]   Built pure-Wayland Spotify client: wlspot, wlspot-d, wlspotctl."
+    fi
+  fi
+
+  local playdir="$SRC_DIR/wlplay"
+  if [[ -d "$playdir" ]]; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "  [dry]  make -C $playdir install -> ~/.local/bin/wlplay + wlplay.desktop"
+    else
+      make -C "$playdir" install >/dev/null && make -C "$playdir" clean >/dev/null
+      echo "  [ok]   Built pure-Wayland Steam/Proton launcher: wlplay."
+    fi
+  fi
+
+  local setdir="$SRC_DIR/wlset"
+  if [[ -d "$setdir" ]]; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "  [dry]  make -C $setdir install -> ~/.local/bin/wlset + wlset.desktop"
+    else
+      make -C "$setdir" install >/dev/null && make -C "$setdir" clean >/dev/null
+      echo "  [ok]   Built pure-Wayland System Settings: wlset."
     fi
   fi
 }
