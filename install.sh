@@ -53,6 +53,16 @@ OS_PLUMBING_PKGS=(
   xdg-user-dirs    # Creates ~/Pictures, ~/Downloads, etc.
 )
 
+# Zero-overhead security, sandboxing & hardware TPM2 SSH stack
+SECURITY_PKGS=(
+  bubblewrap       # Unprivileged namespace sandboxing (appbox + makepkg-box)
+  pacutils         # paccheck --sha256sum cryptographic .mtree verification (sysguard)
+  arch-audit       # Official Arch Security Tracker CVE checks (sysguard)
+  sbctl            # Secure Boot UKI signing & custom key management
+  ssh-tpm-agent    # Hardware TPM2-sealed SSH keys (--no-cache)
+  zenity           # Native Wayland GTK4 PIN prompt for ssh-tpm-askpass
+)
+
 # Minimal Wayland WM & session tools
 WM_CORE_PKGS=(
   mangowm                 # Lightweight C compositor (wlroots + SceneFX)
@@ -104,6 +114,7 @@ MANDATORY_PKGS=(
   "${HW_PKGS[@]}"
   "${LOGIN_PKGS[@]}"
   "${OS_PLUMBING_PKGS[@]}"
+  "${SECURITY_PKGS[@]}"
   "${WM_CORE_PKGS[@]}"
   "${THEME_CORE_PKGS[@]}"
 )
@@ -228,7 +239,7 @@ Options:
   --dry-run             Preview all actions without modifying anything
   --yes                 Accept defaults without prompting
   --no-packages         Skip pacman/AUR installs (configs & services only)
-  --only GROUPS         Comma-separated groups: core,dev,apps,gaming,polish
+  --only GROUPS         Comma-separated groups: core,security,dev,apps,gaming,polish
   -h, --help            Show this help message
 EOF
 }
@@ -594,6 +605,118 @@ configure_firewall() {
   echo "  [ok]   Configured zero-overhead kernel nftables workstation firewall."
 }
 
+configure_hardening() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /etc/systemd/resolved.conf.d/99-hardening.conf, /etc/sysctl.d/99-hardening.conf (and /etc/iwd/main.conf if iwd present)"
+    return
+  fi
+  if [[ -f "$REPO_DIR/etc/systemd/resolved.conf.d/99-hardening.conf" ]]; then
+    sudo install -Dm644 "$REPO_DIR/etc/systemd/resolved.conf.d/99-hardening.conf" /etc/systemd/resolved.conf.d/99-hardening.conf
+    sudo systemctl reload-or-restart systemd-resolved.service 2>/dev/null || true
+  fi
+  if [[ -f "$REPO_DIR/etc/sysctl.d/99-hardening.conf" ]]; then
+    sudo install -Dm644 "$REPO_DIR/etc/sysctl.d/99-hardening.conf" /etc/sysctl.d/99-hardening.conf
+    sudo sysctl -p /etc/sysctl.d/99-hardening.conf >/dev/null
+  fi
+  if [[ -f "$REPO_DIR/etc/iwd/main.conf" ]] && { command -v iwctl >/dev/null 2>&1 || [[ -d /etc/iwd ]]; }; then
+    sudo install -Dm644 "$REPO_DIR/etc/iwd/main.conf" /etc/iwd/main.conf
+    systemctl is-active --quiet iwd.service && sudo systemctl restart iwd.service || true
+  fi
+  echo "  [ok]   Configured DNS hardening (-LLMNR/-mDNS/DoT), kernel sysctls, and Wi-Fi MAC randomization."
+}
+
+configure_sandboxing() {
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /usr/local/bin/{appbox,makepkg-box} and configure yay makepkgbin"
+    echo "  [dry]  link sandboxed .desktop launchers (nuvio.desktop, hydra-neo.desktop)"
+    return
+  fi
+  [[ -f "$REPO_DIR/usr/local/bin/appbox" ]] && sudo install -Dm755 "$REPO_DIR/usr/local/bin/appbox" /usr/local/bin/appbox && rm -f "$HOME/.local/bin/appbox"
+  [[ -f "$REPO_DIR/usr/local/bin/makepkg-box" ]] && sudo install -Dm755 "$REPO_DIR/usr/local/bin/makepkg-box" /usr/local/bin/makepkg-box
+  mkdir -p "$DEST_DIR/yay"
+  python3 - "$DEST_DIR/yay/config.json" <<'PYEOF'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+data = {}
+if p.exists():
+    try:
+        data = json.loads(p.read_text())
+    except Exception:
+        pass
+data["makepkgbin"] = "/usr/local/bin/makepkg-box"
+p.write_text(json.dumps(data, indent=2) + "\n")
+PYEOF
+  link_one "$REPO_DIR/.local/share/applications/nuvio.desktop" "$HOME/.local/share/applications/nuvio.desktop" "app-nuvio.desktop"
+  link_one "$REPO_DIR/.local/share/applications/hydra-neo.desktop" "$HOME/.local/share/applications/hydra-neo.desktop" "app-hydra-neo.desktop"
+  echo "  [ok]   Configured appbox (AMD+NVIDIA bwrap sandbox) and makepkg-box for yay AUR builds."
+}
+
+configure_tpm_ssh() {
+  if [[ ! -e /dev/tpmrm0 ]]; then
+    echo "  [skip] No /dev/tpmrm0 device found — skipping TPM2 SSH agent setup."
+    return 0
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /etc/udev/rules.d/70-tpmrm-uaccess.rules, /usr/local/bin/ssh-tpm-askpass, add $USER to tss"
+    echo "  [dry]  link ssh-tpm-agent --no-cache override, write environment.d/10-ssh-tpm-agent.conf, enable ssh-tpm-agent.socket"
+    return
+  fi
+  sudo install -Dm644 "$REPO_DIR/etc/udev/rules.d/70-tpmrm-uaccess.rules" /etc/udev/rules.d/70-tpmrm-uaccess.rules
+  sudo install -Dm755 "$REPO_DIR/usr/local/bin/ssh-tpm-askpass" /usr/local/bin/ssh-tpm-askpass
+  if getent group tss >/dev/null 2>&1 && ! id -nG "$USER" | grep -qw tss; then
+    sudo usermod -aG tss "$USER"
+  fi
+  sudo udevadm control --reload
+  sudo udevadm trigger --action=change --subsystem-match=tpmrm || true
+
+  link_one "$SRC_DIR/systemd/user/ssh-tpm-agent.service.d/override.conf" \
+    "$DEST_DIR/systemd/user/ssh-tpm-agent.service.d/override.conf" \
+    "systemd-ssh-tpm-agent-override.conf"
+
+  mkdir -p "$DEST_DIR/environment.d"
+  printf 'SSH_AUTH_SOCK=${XDG_RUNTIME_DIR}/ssh-tpm-agent.sock\n' > "$DEST_DIR/environment.d/10-ssh-tpm-agent.conf"
+
+  systemctl --user daemon-reload 2>/dev/null || true
+  systemctl --user enable --now ssh-tpm-agent.socket 2>/dev/null || true
+  systemctl --user restart ssh-tpm-agent.service 2>/dev/null || true
+  echo "  [ok]   Configured hardware TPM2 ssh-tpm-agent (--no-cache, Wayland zenity PIN prompt)."
+  if ! compgen -G "$HOME/.ssh/*.tpm" >/dev/null; then
+    echo "  [note] No TPM SSH key on this machine yet. Generate one with:"
+    echo "         source ~/.zshenv && ssh-tpm-keygen -f ~/.ssh/$(hostname)-github"
+  fi
+}
+
+configure_sysguard() {
+  local src="$REPO_DIR/usr/local/sbin/sysguard"
+  [[ -f "$src" ]] || return 0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "  [dry]  install /usr/local/sbin/sysguard (0700 root:root, user=$USER), /usr/local/sbin/setup-secure-boot"
+    echo "  [dry]  install sysguard{,-deep}.{service,timer}, enable timers, and seal initial baseline"
+    return
+  fi
+  sudo install -dm755 /usr/local/sbin
+  sudo install -dm700 -o root -g root /var/lib/sysguard
+  sed "s/__USER__/$USER/g" "$src" | sudo tee /usr/local/sbin/sysguard >/dev/null
+  sudo chown root:root /usr/local/sbin/sysguard
+  sudo chmod 0700 /usr/local/sbin/sysguard
+  [[ -f "$REPO_DIR/usr/local/sbin/setup-secure-boot" ]] && sudo install -Dm755 "$REPO_DIR/usr/local/sbin/setup-secure-boot" /usr/local/sbin/setup-secure-boot
+  for unit in sysguard.service sysguard.timer sysguard-deep.service sysguard-deep.timer; do
+    sudo install -Dm644 "$REPO_DIR/etc/systemd/system/$unit" "/etc/systemd/system/$unit"
+  done
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now sysguard.timer sysguard-deep.timer
+  sudo /usr/local/sbin/sysguard --accept
+  echo "  [ok]   Installed root-owned sysguard (0 MB idle) and sealed local baseline."
+  if command -v sbctl >/dev/null 2>&1; then
+    local sb_ok
+    sb_ok="$(sbctl status --json 2>/dev/null | python3 -c "import json,sys; print(str(json.load(sys.stdin).get('secure_boot', False)).lower())" 2>/dev/null || echo false)"
+    if [[ "$sb_ok" != "true" ]]; then
+      echo "  [note] Secure Boot is currently disabled on this machine. When ready, run: sudo setup-secure-boot"
+    fi
+  fi
+}
+
 configure_vpn() {
   local bin="$REPO_DIR/usr/local/bin/wg-switch"
   local sud="$REPO_DIR/etc/sudoers.d/wg-switch"
@@ -940,13 +1063,30 @@ if group_selected "gaming"; then
   echo
 fi
 
-# --- PART 2D: Optional Visual Polish ---
+# --- PART 2E: Optional Visual Polish ---
 if group_selected "polish"; then
-  echo "[5/5] Optional Visual Polish (bibata-cursor-theme, qt6ct-kde)"
+  echo "[5/6] Optional Visual Polish (bibata-cursor-theme, qt6ct-kde)"
   if [[ $SKIP_PACKAGES -eq 0 ]] && ask "  Install optional AUR polish packages?" "n"; then
     install_aur_pkgs "${POLISH_AUR_PKGS[@]}"
     apply_gsettings
   fi
+  echo
+fi
+
+# --- PART 3: Security, Sandboxing, TPM2 SSH & sysguard (runs last so baseline seals everything!) ---
+if group_selected "security"; then
+  echo "[6/6] Security Hardening, Sandboxing (appbox + makepkg-box), TPM2 SSH & sysguard"
+  if [[ $SKIP_PACKAGES -eq 0 && -n "$ONLY_GROUPS" ]]; then
+    install_pacman_pkgs nftables "${SECURITY_PKGS[@]}"
+  fi
+  if [[ -n "$ONLY_GROUPS" ]]; then
+    link_one "$REPO_DIR/.zshenv" "$HOME/.zshenv" "zshenv"
+    configure_firewall
+  fi
+  configure_hardening
+  configure_sandboxing
+  configure_tpm_ssh
+  configure_sysguard
   echo
 fi
 

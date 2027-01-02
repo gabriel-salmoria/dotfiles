@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""
+sysguard — Zero-overhead (0 MB idle) root-owned post-boot integrity & CVE checker for Arch Linux.
+Installed at /usr/local/sbin/sysguard (0700 root:root); baseline at /var/lib/sysguard/baseline.json (0600).
+
+Usage:
+  sudo sysguard              Run checks now and print report
+  sudo sysguard --notify     Run quietly; desktop notify only if findings exist (used by systemd timer)
+  sudo sysguard --deep       Run full-system SHA-256 paccheck across ALL installed packages
+  sudo sysguard --report     Show last saved report
+  sudo sysguard --accept     Accept current persistence/config files as the new trusted baseline
+  sudo sysguard --all-cves   Flag Medium/Low upgradable CVEs too (default alerts on High/Critical only)
+"""
+
+import argparse
+import datetime
+import glob
+import hashlib
+import json
+import os
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+STATE_DIR = Path("/var/lib/sysguard")
+BASELINE_PATH = STATE_DIR / "baseline.json"
+REPORT_PATH = STATE_DIR / "last-report.txt"
+TARGET_USER = "__USER__"
+TARGET_HOME = Path(f"/home/{TARGET_USER}")
+MAX_HASH_BYTES = 64 * 1024 * 1024  # Cap at 64 MiB to prevent symlink/sparse-file DoS
+
+# Core high-value packages checked on every boot via cryptographic SHA-256 (.mtree).
+# Filtered at runtime to whichever packages are actually installed on this machine.
+CORE_PACKAGES = [
+    "sudo", "systemd", "linux", "linux-lts", "linux-zen", "amd-ucode", "intel-ucode",
+    "shadow", "pam", "gnupg", "iwd", "nftables", "pacman", "bash", "zsh",
+    "coreutils", "glibc", "util-linux", "polkit", "sbctl", "wireguard-tools",
+    "dbus-broker", "greetd", "wayland", "openssh", "ssh-tpm-agent", "bubblewrap",
+]
+
+# Sensitive system binaries that must NEVER be shadowed in user-writable PATH dirs
+FORBIDDEN_SHADOW_NAMES = {
+    "sudo", "su", "ssh", "scp", "sftp", "gpg", "gpg2", "pacman", "yay", "paru",
+    "passwd", "pkexec", "doas", "sbctl", "nft", "systemctl", "mount", "umount",
+    "login", "chsh", "visudo",
+}
+
+# Expected kernel sysctl hardening values
+EXPECTED_SYSCTLS = {
+    "kernel.kptr_restrict": ("==", 2),
+    "kernel.dmesg_restrict": ("==", 1),
+    "kernel.kexec_load_disabled": ("==", 1),
+    "kernel.yama.ptrace_scope": (">=", 1),
+    "net.ipv4.conf.all.accept_redirects": ("==", 0),
+    "net.ipv6.conf.all.accept_redirects": ("==", 0),
+    "net.ipv4.conf.all.accept_source_route": ("==", 0),
+}
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def run_cmd(cmd, timeout=30):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return None
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", "timed out")
+
+
+def sha256_file(path: Path):
+    """Safely hash a regular file using fstat on the opened fd (avoids FIFO/device hang & huge-file DoS)."""
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"non-regular mode {oct(st.st_mode)}"
+        h = hashlib.sha256()
+        remaining = MAX_HASH_BYTES
+        while remaining > 0:
+            chunk = os.read(fd, min(131072, remaining))
+            if not chunk:
+                break
+            h.update(chunk)
+            remaining -= len(chunk)
+        digest = h.hexdigest()
+        if st.st_size > MAX_HASH_BYTES:
+            return f"prefix64m:{digest}:size={st.st_size}", None
+        return digest, None
+    finally:
+        os.close(fd)
+
+
+def collect_watched_files():
+    """Return sorted list of Paths for system & user persistence/security files to hash."""
+    patterns = [
+        # System security & persistence
+        "/etc/nftables.conf",
+        "/etc/iwd/main.conf",
+        "/etc/sysctl.d/*.conf",
+        "/etc/systemd/resolved.conf.d/*.conf",
+        "/etc/sudoers",
+        "/etc/sudoers.d/*",
+        "/etc/systemd/system/*.service",
+        "/etc/systemd/system/*.timer",
+        "/etc/systemd/system/*.socket",
+        "/etc/zsh/zprofile",
+        "/etc/zsh/zshrc",
+        "/etc/zsh/zshenv",
+        "/etc/cron.d/*",
+        "/etc/cron.daily/*",
+        "/etc/cron.hourly/*",
+        "/etc/cron.weekly/*",
+        "/etc/crontab",
+        "/var/spool/cron/*",
+        "/usr/local/bin/*",
+        "/usr/local/sbin/*",
+        # User persistence & startup (strictly excludes history/compdump/caches)
+        f"{TARGET_HOME}/.bashrc",
+        f"{TARGET_HOME}/.bash_profile",
+        f"{TARGET_HOME}/.profile",
+        f"{TARGET_HOME}/.zshrc",
+        f"{TARGET_HOME}/.zprofile",
+        f"{TARGET_HOME}/.zshenv",
+        f"{TARGET_HOME}/.config/zsh/.zshrc",
+        f"{TARGET_HOME}/.config/zsh/.zprofile",
+        f"{TARGET_HOME}/.config/zsh/.zshenv",
+        f"{TARGET_HOME}/.config/zsh/*.zsh",
+        f"{TARGET_HOME}/.config/mango/config.conf",
+        f"{TARGET_HOME}/.config/environment.d/*.conf",
+        f"{TARGET_HOME}/.ssh/authorized_keys",
+        f"{TARGET_HOME}/.ssh/config",
+        f"{TARGET_HOME}/.ssh/rc",
+        f"{TARGET_HOME}/.local/bin/*",
+        f"{TARGET_HOME}/.local/share/applications/*.desktop",
+        f"{TARGET_HOME}/.config/systemd/user/*.service",
+        f"{TARGET_HOME}/.config/systemd/user/*.timer",
+        f"{TARGET_HOME}/.config/systemd/user/*.socket",
+        f"{TARGET_HOME}/.config/systemd/user/*.d/*.conf",
+        f"{TARGET_HOME}/.config/systemd/user/*.wants/*",
+        f"{TARGET_HOME}/.config/autostart/*",
+    ]
+    seen = {}
+    for pat in patterns:
+        for match in glob.glob(pat):
+            p = Path(match)
+            if p.name.endswith((".bak", "~")):
+                continue
+            if p.is_symlink() or p.is_file():
+                seen[str(p)] = p
+    return [seen[k] for k in sorted(seen.keys())]
+
+
+def snapshot_baseline():
+    snap = {}
+    for p in collect_watched_files():
+        key = str(p)
+        entry = {}
+        if p.is_symlink():
+            entry["symlink"] = os.readlink(p)
+        try:
+            if p.is_file():
+                digest, err = sha256_file(p)
+                entry["sha256"] = digest
+                if err:
+                    entry["note"] = err
+            else:
+                entry["sha256"] = None
+        except OSError as e:
+            entry["error"] = str(e)
+        snap[key] = entry
+    return snap
+
+
+def save_baseline():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    snap = snapshot_baseline()
+    data = {
+        "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "files": snap,
+    }
+    BASELINE_PATH.write_text(json.dumps(data, indent=2) + "\n")
+    os.chmod(BASELINE_PATH, 0o600)
+    return len(snap)
+
+
+def log_journal(priority, message):
+    if shutil.which("logger"):
+        run_cmd(["logger", "-p", f"daemon.{priority}", "-t", "sysguard", message], timeout=5)
+
+
+def send_desktop_notification(urgency, title, body):
+    """Send notification to the active desktop user session (matches /usr/local/bin/battery-notify)."""
+    notify_bin = "/usr/bin/notify-send"
+    if not os.path.isfile(notify_bin):
+        return False
+    for bus_str in sorted(glob.glob("/run/user/*/bus")):
+        bus = Path(bus_str)
+        if not bus.is_socket():
+            continue
+        rt = bus.parent
+        uid_str = rt.name
+        if not uid_str.isdigit():
+            continue
+        try:
+            user = pwd.getpwuid(int(uid_str)).pw_name
+        except KeyError:
+            continue
+        timeout_ms = "0" if urgency == "critical" else "12000"
+        icon = "security-low" if urgency == "critical" else "security-medium"
+        res = run_cmd(
+            [
+                "runuser", "-u", user, "--",
+                "env",
+                f"XDG_RUNTIME_DIR={rt}",
+                f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}",
+                notify_bin,
+                "-a", "sysguard",
+                "-u", urgency,
+                "-t", timeout_ms,
+                "-h", "string:x-canonical-private-synchronous:sysguard",
+                "-i", icon,
+                title,
+                body,
+            ],
+            timeout=5,
+        )
+        if res and res.returncode == 0:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Security checks
+# ---------------------------------------------------------------------------
+
+def check_packages(deep=False):
+    criticals, warnings, notes = [], [], []
+    if not shutil.which("paccheck"):
+        warnings.append("paccheck (pacutils) not installed — skipped SHA-256 package verification")
+        return criticals, warnings, notes
+
+    if deep:
+        cmd = ["paccheck", "--sha256sum", "--quiet"]
+        label = "all installed packages (deep)"
+        timeout = 600
+    else:
+        r_q = run_cmd(["pacman", "-Qq"], timeout=10)
+        installed_set = set(r_q.stdout.splitlines()) if (r_q and r_q.returncode == 0) else set()
+        installed = [p for p in CORE_PACKAGES if p in installed_set]
+        if not installed:
+            warnings.append("Could not query installed core packages for paccheck")
+            return criticals, warnings, notes
+        cmd = ["paccheck", "--sha256sum", "--quiet"] + installed
+        label = f"{len(installed)} core packages"
+        timeout = 60
+
+    res = run_cmd(cmd, timeout=timeout)
+    if res is None:
+        warnings.append("Failed to run paccheck")
+        return criticals, warnings, notes
+    if res.returncode == 124:
+        warnings.append(f"paccheck timed out on {label}")
+        return criticals, warnings, notes
+
+    bad_lines = [l.strip() for l in (res.stdout + "\n" + res.stderr).splitlines() if l.strip()]
+    mismatches = [l for l in bad_lines if "mismatch" in l.lower() or "missing" in l.lower() or "altered" in l.lower()]
+    if mismatches:
+        for line in mismatches[:20]:
+            criticals.append(f"Package SHA-256 integrity failure: {line}")
+        if len(mismatches) > 20:
+            criticals.append(f"...and {len(mismatches) - 20} more package integrity mismatches")
+    elif res.returncode != 0 and bad_lines:
+        warnings.append(f"paccheck returned {res.returncode}: {bad_lines[0]}")
+    else:
+        notes.append(f"Package SHA-256 check passed ({label})")
+    return criticals, warnings, notes
+
+
+def check_secure_boot():
+    criticals, warnings, notes = [], [], []
+    if not shutil.which("sbctl"):
+        notes.append("sbctl not installed — Secure Boot check skipped")
+        return criticals, warnings, notes
+
+    res = run_cmd(["sbctl", "status", "--json"], timeout=10)
+    if not res or res.returncode != 0:
+        warnings.append("sbctl status failed")
+        return criticals, warnings, notes
+    try:
+        st = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        warnings.append("Could not parse sbctl status JSON")
+        return criticals, warnings, notes
+
+    if not st.get("installed"):
+        notes.append("Secure Boot keys not enrolled yet (run 'sudo setup-secure-boot' when ready)")
+        return criticals, warnings, notes
+
+    if not st.get("secure_boot"):
+        criticals.append("Secure Boot is DISABLED!")
+    if st.get("setup_mode"):
+        criticals.append("UEFI Secure Boot Setup Mode is ENABLED!")
+
+    ver = run_cmd(["sbctl", "verify", "--json"], timeout=15)
+    unsigned = []
+    if ver and ver.stdout.strip().startswith("["):
+        try:
+            for item in json.loads(ver.stdout):
+                if not item.get("is_signed"):
+                    unsigned.append(item.get("file_name", "unknown"))
+        except json.JSONDecodeError:
+            pass
+    elif ver:
+        for line in ver.stdout.splitlines():
+            if "not signed" in line.lower() or line.strip().startswith("✗"):
+                unsigned.append(line.strip())
+
+    if unsigned:
+        criticals.append("Unsigned boot EFI image(s): " + ", ".join(unsigned))
+    elif st.get("secure_boot") and not st.get("setup_mode"):
+        notes.append("Secure Boot active (user mode) & all /boot EFI images signed")
+    return criticals, warnings, notes
+
+
+def check_kernel_and_firewall():
+    criticals, warnings, notes = [], [], []
+
+    preload = Path("/etc/ld.so.preload")
+    if preload.exists():
+        content = preload.read_text(errors="ignore").strip()
+        if content:
+            criticals.append(f"/etc/ld.so.preload is NON-EMPTY: {content[:120]}")
+        else:
+            warnings.append("/etc/ld.so.preload exists (empty)")
+
+    sysctl_bad = []
+    for key, (op, expected) in EXPECTED_SYSCTLS.items():
+        proc_path = Path("/proc/sys") / key.replace(".", "/")
+        try:
+            val = int(proc_path.read_text().strip())
+        except Exception:
+            sysctl_bad.append(f"{key}=unreadable")
+            continue
+        ok = (val == expected) if op == "==" else (val >= expected)
+        if not ok:
+            sysctl_bad.append(f"{key}={val} (expected {op}{expected})")
+    if sysctl_bad:
+        warnings.append("Kernel sysctl drift: " + ", ".join(sysctl_bad))
+
+    if shutil.which("nft"):
+        res = run_cmd(["nft", "list", "table", "inet", "filter"], timeout=5)
+        if not res or res.returncode != 0:
+            criticals.append("nftables 'inet filter' table missing or unreadable!")
+        else:
+            text = res.stdout
+            in_input = False
+            input_drop = False
+            forward_drop = False
+            in_forward = False
+            weird_accepts = []
+
+            for raw in text.splitlines():
+                line = raw.strip()
+                if line.startswith("chain input"):
+                    in_input, in_forward = True, False
+                    continue
+                if line.startswith("chain forward"):
+                    in_input, in_forward = False, True
+                    continue
+                if line.startswith("chain "):
+                    in_input = in_forward = False
+                    continue
+                if line == "}":
+                    in_input = in_forward = False
+                    continue
+                if in_input:
+                    if "policy drop" in line:
+                        input_drop = True
+                    elif "accept" in line:
+                        allowed = (
+                            'iifname "lo"' in line
+                            or "ct state" in line
+                            or "icmp type" in line
+                            or "icmpv6 type" in line
+                            or "dport 51820" in line
+                            or ("dport 8421" in line and 'comment "lgcast"' in line)
+                        )
+                        if not allowed:
+                            weird_accepts.append(line)
+                elif in_forward and "policy drop" in line:
+                    forward_drop = True
+
+            if not input_drop:
+                criticals.append("nftables input chain is NOT policy drop!")
+            if not forward_drop:
+                warnings.append("nftables forward chain is not policy drop")
+            for rule in weird_accepts:
+                warnings.append(f"Unexpected nftables inbound accept rule: {rule}")
+
+            if input_drop and forward_drop and not weird_accepts and not sysctl_bad and not preload.exists():
+                notes.append("Firewall (policy drop), sysctls, and ld.so.preload clean")
+    else:
+        warnings.append("nft binary not found")
+
+    return criticals, warnings, notes
+
+
+def check_shadow_binaries():
+    criticals, warnings, notes = [], [], []
+    for d in (TARGET_HOME / ".local/bin", Path("/usr/local/bin")):
+        if not d.is_dir():
+            continue
+        for item in d.iterdir():
+            if item.name in FORBIDDEN_SHADOW_NAMES:
+                criticals.append(f"PATH-hijack binary detected: {item}")
+    if not criticals:
+        notes.append("No shadowed privileged binaries in ~/.local/bin or /usr/local/bin")
+    return criticals, warnings, notes
+
+
+def check_baseline():
+    criticals, warnings, notes = [], [], []
+    if not BASELINE_PATH.exists():
+        n = save_baseline()
+        notes.append(f"Initialized persistence baseline ({n} files)")
+        return criticals, warnings, notes
+
+    try:
+        saved = json.loads(BASELINE_PATH.read_text()).get("files", {})
+    except Exception as e:
+        warnings.append(f"Failed to read baseline ({e})")
+        return criticals, warnings, notes
+
+    current = snapshot_baseline()
+    added = sorted(set(current) - set(saved))
+    removed = sorted(set(saved) - set(current))
+    modified = sorted(k for k in (set(current) & set(saved)) if current[k] != saved[k])
+
+    for p in added:
+        warnings.append(f"Baseline NEW file: {p}")
+    for p in modified:
+        warnings.append(f"Baseline MODIFIED: {p}")
+    for p in removed:
+        warnings.append(f"Baseline REMOVED: {p}")
+
+    if not (added or removed or modified):
+        notes.append(f"Persistence baseline clean ({len(current)} files unchanged)")
+    return criticals, warnings, notes
+
+
+def check_cves(include_all=False):
+    criticals, warnings, notes = [], [], []
+    if not shutil.which("arch-audit"):
+        warnings.append("arch-audit not installed — skipped CVE check")
+        return criticals, warnings, notes
+
+    res = run_cmd(["arch-audit", "-u", "--format", "%s|%n|%v|%c|%t"], timeout=15)
+    if not res:
+        warnings.append("arch-audit failed to run")
+        return criticals, warnings, notes
+    if res.returncode != 0:
+        err_txt = (res.stderr or "").strip().lower()
+        if any(k in err_txt for k in ("dns", "resolve", "network", "connect", "timed out", "hyper", "reqwest", "http")):
+            notes.append("CVE check skipped (offline / network unreachable)")
+        else:
+            notes.append(f"CVE check unavailable ({(res.stderr or 'rc=' + str(res.returncode)).strip()[:80]})")
+        return criticals, warnings, notes
+
+    high_crit = []
+    med_low = []
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line or "|" not in line:
+            continue
+        parts = [x.strip() for x in line.split("|", 4)]
+        if len(parts) < 4:
+            continue
+        sev, pkg, fixed, cves = parts[0], parts[1], parts[2], parts[3]
+        vtype = parts[4] if len(parts) > 4 else ""
+        summary = f"[{sev}] {pkg} -> fix {fixed} ({cves}{': ' + vtype if vtype else ''})"
+        if sev.lower() in ("critical", "high"):
+            high_crit.append((sev.lower(), summary))
+        else:
+            med_low.append(summary)
+
+    for sev, summary in high_crit:
+        if sev == "critical":
+            criticals.append(f"CVE {summary}")
+        else:
+            warnings.append(f"CVE {summary}")
+
+    if include_all:
+        for summary in med_low:
+            warnings.append(f"CVE {summary}")
+    elif med_low:
+        notes.append(f"{len(med_low)} Medium/Low upgradable CVE(s) (run 'arch-audit -u' to view)")
+
+    if not high_crit and not med_low:
+        notes.append("No upgradable CVEs (arch-audit -u clean)")
+    return criticals, warnings, notes
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    if os.geteuid() != 0:
+        print("Run as root: sudo sysguard", file=sys.stderr)
+        sys.exit(1)
+
+    parser = argparse.ArgumentParser(prog="sysguard", description="Root-owned Arch Linux security & integrity checker.")
+    parser.add_argument("--notify", action="store_true", help="Send desktop alert only if findings exist")
+    parser.add_argument("--deep", action="store_true", help="Run full-system SHA-256 paccheck across ALL packages")
+    parser.add_argument("--report", action="store_true", help="Display the last saved report")
+    parser.add_argument("--accept", action="store_true", help="Accept current persistence/config files into baseline")
+    parser.add_argument("--all-cves", action="store_true", help="Also warn on Medium/Low upgradable CVEs")
+    args = parser.parse_args()
+
+    if args.report:
+        if REPORT_PATH.exists():
+            print(REPORT_PATH.read_text(), end="")
+        else:
+            print("No report saved yet. Run: sudo sysguard")
+        return
+
+    if args.accept:
+        n = save_baseline()
+        print(f"Baseline updated ({n} files hashed -> {BASELINE_PATH}).")
+        log_journal("info", f"Baseline manually updated ({n} files)")
+        return
+
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    mode = "deep" if args.deep else "boot"
+
+    all_crit, all_warn, all_notes = [], [], []
+    checks = [
+        check_secure_boot(),
+        check_kernel_and_firewall(),
+        check_shadow_binaries(),
+        check_baseline(),
+        check_packages(deep=args.deep),
+        check_cves(include_all=args.all_cves),
+    ]
+    for c, w, n in checks:
+        all_crit.extend(c)
+        all_warn.extend(w)
+        all_notes.extend(n)
+
+    lines = [f"sysguard ({mode}) — {now}"]
+    if all_crit:
+        lines.append("\n[CRITICAL]")
+        lines.extend(f"  ! {x}" for x in all_crit)
+    if all_warn:
+        lines.append("\n[WARNING]")
+        lines.extend(f"  * {x}" for x in all_warn)
+    if all_notes:
+        lines.append("\n[OK]")
+        lines.extend(f"  + {x}" for x in all_notes)
+    lines.append("")
+    if all_warn and any("Baseline " in w for w in all_warn):
+        lines.append("Tip: if baseline changes were intentional, run: sudo sysguard --accept")
+    report = "\n".join(lines).rstrip() + "\n"
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    REPORT_PATH.write_text(report)
+    os.chmod(REPORT_PATH, 0o600)
+
+    if all_crit:
+        log_journal("err", f"CRITICAL ({len(all_crit)} critical, {len(all_warn)} warnings): {all_crit[0]}")
+    elif all_warn:
+        log_journal("warning", f"WARNING ({len(all_warn)} warnings): {all_warn[0]}")
+    else:
+        log_journal("info", f"Clean ({mode}): all checks passed")
+
+    if args.notify:
+        if all_crit or all_warn:
+            urg = "critical" if all_crit else "normal"
+            total = len(all_crit) + len(all_warn)
+            title = f"sysguard: {len(all_crit)} critical" if all_crit else f"sysguard: {len(all_warn)} warning(s)"
+            preview = (all_crit + all_warn)[:3]
+            body = "\n".join(preview)
+            if total > 3:
+                body += f"\n(+{total - 3} more)"
+            body += "\nRun: sudo sysguard --report"
+            send_desktop_notification(urg, title, body)
+    else:
+        print(report, end="")
+
+    sys.exit(2 if all_crit else (1 if all_warn else 0))
+
+
+if __name__ == "__main__":
+    main()

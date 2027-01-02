@@ -1,0 +1,10 @@
+[Unit]
+Description=Run weekly deep SHA-256 package check on AC power
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

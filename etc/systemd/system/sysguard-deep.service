@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly full-system SHA-256 package integrity sweep (AC power, idle I/O)
+After=local-fs.target
+ConditionACPower=true
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/local/sbin/sysguard --deep --notify
+SuccessExitStatus=0 1 2

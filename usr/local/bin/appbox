@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# appbox — Lightweight bubblewrap (bwrap) sandbox for untrusted GUI/CLI apps.
+# Hides ~/.ssh, ~/.gnupg, browser profiles/cookies, ~/.local/bin, ~/dotfiles, and everything
+# in $HOME except paths explicitly granted via --rw / --ro.
+# Works on both AMD (/dev/dri) and NVIDIA (/dev/nvidia*) desktops/laptops.
+#
+# Usage:
+#   appbox [--rw PATH]... [--ro PATH]... [--gamepad] [--no-net] -- COMMAND [ARGS...]
+
+set -euo pipefail
+
+RW_PATHS=()
+RO_PATHS=()
+ALLOW_GAMEPAD=0
+ALLOW_NET=1
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --rw)
+            [[ $# -ge 2 ]] || { echo "appbox: --rw requires a path" >&2; exit 2; }
+            RW_PATHS+=("$2")
+            shift 2
+            ;;
+        --ro)
+            [[ $# -ge 2 ]] || { echo "appbox: --ro requires a path" >&2; exit 2; }
+            RO_PATHS+=("$2")
+            shift 2
+            ;;
+        --gamepad)
+            ALLOW_GAMEPAD=1
+            shift
+            ;;
+        --no-net)
+            ALLOW_NET=0
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -h|--help)
+            sed -n '2,9p' "$0"
+            exit 0
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [[ $# -eq 0 ]]; then
+    echo "Usage: appbox [--rw PATH]... [--ro PATH]... [--gamepad] [--no-net] -- COMMAND [ARGS...]" >&2
+    exit 2
+fi
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+ARGS=(
+    --die-with-parent
+    --new-session
+    --unshare-pid
+    --unshare-ipc
+    --unshare-uts
+    --cap-drop ALL
+    --proc /proc
+    --dev /dev
+    --tmpfs /tmp
+    --tmpfs /run
+    --tmpfs /dev/shm
+    --tmpfs "$HOME"
+    --ro-bind /usr /usr
+    --ro-bind /etc /etc
+    --ro-bind-try /opt /opt
+    --ro-bind-try /bin /bin
+    --ro-bind-try /sbin /sbin
+    --ro-bind-try /lib /lib
+    --ro-bind-try /lib64 /lib64
+    --ro-bind-try /run/systemd/resolve /run/systemd/resolve
+    --ro-bind-try /sys/dev /sys/dev
+    --ro-bind-try /sys/devices /sys/devices
+    --ro-bind-try /sys/class /sys/class
+    --ro-bind-try /sys/bus /sys/bus
+    --dev-bind-try /dev/dri /dev/dri
+    --dev-bind-try /dev/nvidiactl /dev/nvidiactl
+    --dev-bind-try /dev/nvidia-modeset /dev/nvidia-modeset
+    --dev-bind-try /dev/nvidia-uvm /dev/nvidia-uvm
+    --dev-bind-try /dev/nvidia-uvm-tools /dev/nvidia-uvm-tools
+    --dev-bind-try /dev/nvidia-caps /dev/nvidia-caps
+    --dir "$RUNTIME_DIR"
+    --ro-bind-try "$HOME/.local/share/fonts" "$HOME/.local/share/fonts"
+    --ro-bind-try "$HOME/.config/fontconfig" "$HOME/.config/fontconfig"
+    --ro-bind-try "$HOME/.config/gtk-3.0" "$HOME/.config/gtk-3.0"
+    --ro-bind-try "$HOME/.config/gtk-4.0" "$HOME/.config/gtk-4.0"
+    --ro-bind-try "$HOME/.icons" "$HOME/.icons"
+    --ro-bind-try "$HOME/.local/share/icons" "$HOME/.local/share/icons"
+    --unsetenv SSH_AUTH_SOCK
+    --unsetenv SSH_AGENT_PID
+    --unsetenv GPG_AGENT_INFO
+)
+
+# Bind any /dev/nvidia[0-9]* GPU device nodes on NVIDIA desktops
+shopt -s nullglob
+for nv in /dev/nvidia[0-9]*; do
+    ARGS+=(--dev-bind "$nv" "$nv")
+done
+shopt -u nullglob
+
+if [[ ${ALLOW_NET} -eq 0 ]]; then
+    ARGS+=(--unshare-net)
+fi
+
+if [[ ${ALLOW_GAMEPAD} -eq 1 ]]; then
+    ARGS+=(--dev-bind-try /dev/input /dev/input --dev-bind-try /dev/uinput /dev/uinput)
+    shopt -s nullglob
+    for h in /dev/hidraw*; do
+        ARGS+=(--dev-bind "$h" "$h")
+    done
+    shopt -u nullglob
+fi
+
+# Wayland socket
+if [[ -n "${WAYLAND_DISPLAY:-}" && -S "${RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]]; then
+    ARGS+=(--bind "${RUNTIME_DIR}/${WAYLAND_DISPLAY}" "${RUNTIME_DIR}/${WAYLAND_DISPLAY}")
+fi
+
+# PipeWire & PulseAudio sockets for audio
+shopt -s nullglob
+for sock in "${RUNTIME_DIR}"/pipewire-*; do
+    [[ -S "$sock" ]] && ARGS+=(--bind "$sock" "$sock")
+done
+shopt -u nullglob
+if [[ -d "${RUNTIME_DIR}/pulse" ]]; then
+    ARGS+=(--bind "${RUNTIME_DIR}/pulse" "${RUNTIME_DIR}/pulse")
+fi
+
+# XWayland fallback if $DISPLAY is set (e.g. Java/Compose or Wine apps)
+if [[ -n "${DISPLAY:-}" && -d /tmp/.X11-unix ]]; then
+    ARGS+=(--ro-bind /tmp/.X11-unix /tmp/.X11-unix)
+fi
+
+# Create & bind explicitly allowed RW paths (~ expanded dynamically to $HOME)
+for raw in "${RW_PATHS[@]}"; do
+    p="${raw/#\~/$HOME}"
+    mkdir -p "$p"
+    ARGS+=(--bind "$p" "$p")
+done
+
+# Bind explicitly allowed RO paths
+for raw in "${RO_PATHS[@]}"; do
+    p="${raw/#\~/$HOME}"
+    [[ -e "$p" ]] && ARGS+=(--ro-bind "$p" "$p")
+done
+
+exec /usr/bin/bwrap "${ARGS[@]}" -- "$@"

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nuvio
+Comment=Nuvio Media Player (sandboxed via appbox)
+Exec=/usr/local/bin/appbox --rw ~/.config/nuvio --rw ~/.cache/nuvio --rw ~/.local/share/nuvio -- /opt/nuvio/bin/Nuvio %u
+Icon=nuvio
+Terminal=false
+Categories=AudioVideo;
+StartupNotify=true
+StartupWMClass=com-nuvio-app-MainKt
+MimeType=x-scheme-handler/nuvio;x-scheme-handler/stremio;

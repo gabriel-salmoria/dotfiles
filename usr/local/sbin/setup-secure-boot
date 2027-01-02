@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# setup-secure-boot — Safe, idempotent Secure Boot + UKI/systemd-boot signing helper via sbctl.
+# Always enrolls Microsoft (-m) + firmware builtin (-f) keys so AMD/Intel/NVIDIA Option ROMs stay bootable.
+
+set -euo pipefail
+
+if [[ ${EUID} -ne 0 ]]; then
+    echo "Please run as root: sudo $0" >&2
+    exit 1
+fi
+
+if ! command -v sbctl >/dev/null 2>&1; then
+    echo "Installing sbctl..."
+    pacman -S --needed --noconfirm sbctl
+fi
+
+LOADER_CONF="/boot/loader/loader.conf"
+if [[ -f "${LOADER_CONF}" ]]; then
+    [[ -f "${LOADER_CONF}.bak" ]] || cp -a "${LOADER_CONF}" "${LOADER_CONF}.bak"
+    if grep -qE '^\s*editor\b' "${LOADER_CONF}"; then
+        sed -i -E 's/^\s*editor\b.*/editor no/' "${LOADER_CONF}"
+    else
+        printf '\neditor no\n' >> "${LOADER_CONF}"
+    fi
+    echo "  [ok] Set 'editor no' in ${LOADER_CONF}."
+fi
+
+read_sbctl_field() {
+    sbctl status --json | python3 -c "import json,sys; d=json.load(sys.stdin); print(str(d.get('$1', False)).lower())"
+}
+
+if [[ "$(read_sbctl_field installed)" != "true" ]]; then
+    echo "==> Creating custom Secure Boot keys..."
+    sbctl create-keys
+fi
+
+echo "==> Signing systemd-boot, UKIs, and kernel images on /boot..."
+if [[ -f /usr/lib/systemd/boot/efi/systemd-bootx64.efi ]]; then
+    sbctl sign -s -o /usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed /usr/lib/systemd/boot/efi/systemd-bootx64.efi
+fi
+
+SIGN_TARGETS=(
+    /boot/EFI/systemd/systemd-bootx64.efi
+    /boot/EFI/BOOT/BOOTX64.EFI
+)
+shopt -s nullglob
+for f in /boot/EFI/Linux/*.efi /boot/vmlinuz-*; do
+    SIGN_TARGETS+=("${f}")
+done
+shopt -u nullglob
+
+SIGNED=0
+for f in "${SIGN_TARGETS[@]}"; do
+    if [[ -f "${f}" ]]; then
+        sbctl sign -s "${f}"
+        SIGNED=$((SIGNED + 1))
+    fi
+done
+echo "  [ok] Signed ${SIGNED} boot EFI image(s)."
+sbctl verify || true
+
+SB_ENABLED="$(read_sbctl_field secure_boot)"
+SB_SETUP="$(read_sbctl_field setup_mode)"
+
+echo ""
+if [[ "${SB_ENABLED}" == "true" ]]; then
+    echo "  [ok] Secure Boot is already enabled and all boot images are verified."
+elif [[ "${SB_SETUP}" == "true" ]]; then
+    echo "==> UEFI is in Setup Mode — enrolling custom keys + Microsoft (-m) + firmware builtin (-f)."
+    read -r -p "Enroll Secure Boot keys now? [y/N]: " ans
+    if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+        sbctl enroll-keys -m -f
+        echo "  [ok] Keys enrolled! Reboot into UEFI (systemctl reboot --firmware-setup), enable Secure Boot, and set a UEFI Supervisor password."
+    else
+        echo "  [skip] Skipped enrollment."
+    fi
+else
+    echo "UEFI is NOT in Setup Mode yet. To finish enabling Secure Boot:"
+    echo "  1. Reboot into UEFI: systemctl reboot --firmware-setup"
+    echo "  2. In UEFI Security / Boot menu, Erase/Clear Secure Boot Keys ONLY"
+    echo "     (do NOT click Restore Factory Keys; leave Secure Boot Disabled for this reboot)."
+    echo "  3. Boot back into Arch, verify 'sbctl status' shows Setup Mode: Enabled, then run:"
+    echo "       sudo setup-secure-boot"
+    echo "  4. Reboot into UEFI once more, enable Secure Boot, and set a UEFI Supervisor password."
+fi

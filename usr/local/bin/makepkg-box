@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# makepkg-box — Bubblewrap sandbox wrapper for makepkg (used as yay's makepkgbin).
+# Prevents malicious AUR PKGBUILDs from reading ~/.ssh, browser cookies, ~/dotfiles,
+# Wayland clipboard/display, D-Bus, or SSH/TPM agents during build.
+
+set -euo pipefail
+
+YAY_CACHE="${HOME}/.cache/yay"
+mkdir -p "${YAY_CACHE}"
+
+ARGS=(
+    --die-with-parent
+    --new-session
+    --unshare-pid
+    --unshare-ipc
+    --unshare-uts
+    --cap-drop ALL
+    --proc /proc
+    --dev /dev
+    --tmpfs /tmp
+    --tmpfs /run
+    --tmpfs /dev/shm
+    --tmpfs "${HOME}"
+    --ro-bind /usr /usr
+    --ro-bind /etc /etc
+    --ro-bind-try /bin /bin
+    --ro-bind-try /sbin /sbin
+    --ro-bind-try /lib /lib
+    --ro-bind-try /lib64 /lib64
+    --ro-bind-try /opt /opt
+    --ro-bind-try /var/lib/pacman /var/lib/pacman
+    --ro-bind-try /run/systemd/resolve /run/systemd/resolve
+    --ro-bind-try "${HOME}/.gnupg/pubring.kbx" "${HOME}/.gnupg/pubring.kbx"
+    --bind "${YAY_CACHE}" "${YAY_CACHE}"
+    --unsetenv SSH_AUTH_SOCK
+    --unsetenv SSH_AGENT_PID
+    --unsetenv GPG_AGENT_INFO
+    --unsetenv WAYLAND_DISPLAY
+    --unsetenv DISPLAY
+    --unsetenv DBUS_SESSION_BUS_ADDRESS
+    --unsetenv XDG_RUNTIME_DIR
+)
+
+# If invoked outside ~/.cache/yay (e.g. manual build), also mount current working dir RW
+case "${PWD}" in
+    "${YAY_CACHE}"|"${YAY_CACHE}"/*) ;;
+    *) ARGS+=(--bind "${PWD}" "${PWD}") ;;
+esac
+
+ARGS+=(--chdir "${PWD}")
+
+exec /usr/bin/bwrap "${ARGS[@]}" -- /usr/bin/makepkg "$@"

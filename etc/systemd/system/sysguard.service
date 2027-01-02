@@ -1,0 +1,11 @@
+[Unit]
+Description=Post-boot cryptographic integrity, persistence & CVE check (0 MB idle)
+After=local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=best-effort
+ExecStart=/usr/local/sbin/sysguard --notify
+SuccessExitStatus=0 1 2

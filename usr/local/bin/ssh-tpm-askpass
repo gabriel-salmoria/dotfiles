@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# ssh-tpm-askpass — Native Wayland PIN / confirmation prompt for ssh-tpm-agent (--no-cache) via zenity.
+set -euo pipefail
+PROMPT="${1:-Enter TPM2 SSH PIN:}"
+if [[ "${SSH_ASKPASS_PROMPT:-}" == "confirm" ]]; then
+    exec /usr/bin/zenity --question --title="TPM2 SSH Approval" --text="${PROMPT}"
+fi
+exec /usr/bin/zenity --entry --hide-text --title="TPM2 SSH Authentication" --text="${PROMPT}"

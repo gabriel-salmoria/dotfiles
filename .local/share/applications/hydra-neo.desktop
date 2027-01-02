@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Hydra
+Comment=Game launcher (sandboxed via appbox)
+Exec=/usr/local/bin/appbox --gamepad --rw ~/.config/hydralauncher-native --rw ~/.local/share/hydra-neo --rw ~/.cache/hydra-neo --rw ~/Games --rw ~/Downloads -- /opt/hydra-neo/hydra %U
+Terminal=false
+Type=Application
+Icon=hydra-neo
+StartupWMClass=hydra-neo
+MimeType=x-scheme-handler/hydralauncher;
+Categories=Game;

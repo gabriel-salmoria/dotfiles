@@ -1,0 +1,10 @@
+[Unit]
+Description=Run sysguard after boot and daily
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=1d
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
